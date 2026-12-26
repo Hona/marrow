@@ -9573,13 +9573,13 @@ public final class Mc264HooksTest {
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_FENCE_GATE_BLOCK, false, false, false), "base client targets FenceGateBlock");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_BLOCK_STATE_BASE, true), "server targets BlockStateBase");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_VEGETATION_BLOCK, true), "server targets VegetationBlock");
-        check(Mc264Hooks.targetClasses(false, false, false).size() == 250,
-            "expected 250 base client target classes when agent=false, got "
+        check(Mc264Hooks.targetClasses(false, false, false).size() == 251,
+            "expected 251 base client target classes when agent=false, got "
                 + Mc264Hooks.targetClasses(false, false, false).size());
-        check(Mc264Hooks.targetClasses(false, true, false).size() == 251,
-            "expected 251 client target classes when agent=true, headless=false, got "
+        check(Mc264Hooks.targetClasses(false, true, false).size() == 252,
+            "expected 252 client target classes when agent=true, headless=false, got "
                 + Mc264Hooks.targetClasses(false, true, false).size());
-        check(clientTargets.size() == 252, "expected 252 client target classes, got " + clientTargets.size());
+        check(clientTargets.size() == 253, "expected 253 client target classes, got " + clientTargets.size());
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, true), "server targets TagLoader");
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_TAG_LOADER, false, false, false), "base client targets TagLoader");
         check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_TAG_LOADER, true).stream().anyMatch(hook ->
@@ -9888,6 +9888,7 @@ public final class Mc264HooksTest {
             Mc264Hooks.CLS_PARTICLE_ENGINE,
             Mc264Hooks.CLS_FLUID_STATE_MODEL_SET,
             Mc264Hooks.CLS_ABSTRACT_MOUNT_INVENTORY_SCREEN,
+            Mc264Hooks.CLS_CHAT_SCREEN,
             Mc264Hooks.CLS_MODEL_FEATURE_RENDERER,
             Mc264Hooks.CLS_BANNER_RENDERER,
             Mc264Hooks.CLS_BLOCK_ENTITY_RENDER_DISPATCHER,
@@ -10944,6 +10945,18 @@ public final class Mc264HooksTest {
                     } else if (Mc264Hooks.CLS_ANVIL_SCREEN.equals(internal)) {
                         check(ClassFile.of().parse(patched).interfaces().stream().anyMatch(ie -> Mc264Hooks.ANVIL_SCREEN_ACCESS.equals(ie.asInternalName())),
                             "patched 26.4.1 AnvilScreen implements AnvilScreenAccess");
+                    } else if (Mc264Hooks.CLS_CHAT_SCREEN.equals(internal)) {
+                        var chatModel = ClassFile.of().parse(patched);
+                        check(chatModel.interfaces().stream().anyMatch(ie -> Mc264Hooks.CHAT_SCREEN_ACCESS.equals(ie.asInternalName())),
+                            "patched 26.4.1 ChatScreen implements ChatScreenAccess");
+                        check(chatModel.methods().stream().anyMatch(mm -> mm.methodName().stringValue().equals("marrow$getInput")
+                                && mm.methodType().stringValue().equals("()Lnet/minecraft/client/gui/components/EditBox;")),
+                            "patched 26.4.1 ChatScreen exposes marrow$getInput");
+                        check(chatModel.methods().stream().anyMatch(mm -> mm.methodName().stringValue().equals("marrow$getCommandSuggestions")
+                                && mm.methodType().stringValue().equals("()Lnet/minecraft/client/gui/components/CommandSuggestions;")),
+                            "patched 26.4.1 ChatScreen exposes marrow$getCommandSuggestions");
+                        check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
+                            "dedicated server does not patch ChatScreen");
                     } else if (Mc264Hooks.CLS_POTION_CONTENTS.equals(internal)) {
                         check(methodInvokes(patched, "getColorOr", "(I)I")
                                 .contains(Mc264Hooks.ITEM_DISPLAY + ".filterPotionColor"),

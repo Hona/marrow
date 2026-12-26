@@ -41,13 +41,15 @@ public final class DebugScreenCodec {
     public static final int SYNC_OP_CLIENT_OPTION_INT_SET = 210;
     public static final int SYNC_OP_CLIPBOARD_GET = 211;
     public static final int SYNC_OP_CLIPBOARD_SET = 212;
+    public static final int SYNC_OP_CHAT_INPUT_GET = 213;
+    public static final int SYNC_OP_CHAT_INPUT_SET = 214;
 
     /** Maximum UTF-8 byte length for {@code Ui.get_clipboard} and {@code Ui.set_clipboard_large} (2 MiB). */
     public static final int CLIPBOARD_LARGE_MAX_BYTES = 2_097_152;
 
-    /** Returns {@code true} when {@code op} belongs to the client-only debug-screen/clipboard sync range. */
+    /** Returns {@code true} when {@code op} belongs to the client-only debug-screen/clipboard/chat-input sync range. */
     public static boolean isDebugSyncOp(int op) {
-        return op >= SYNC_OP_DEBUG_OVERLAY_STATE && op <= SYNC_OP_CLIPBOARD_SET;
+        return op >= SYNC_OP_DEBUG_OVERLAY_STATE && op <= SYNC_OP_CHAT_INPUT_SET;
     }
 
     // ---- DebugOverlayState (32 B) & control bits ----

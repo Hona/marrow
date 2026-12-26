@@ -1394,6 +1394,7 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == SYNC_OP_DEBUG_TARGET
         || op == SYNC_OP_CLIENT_OPTION_INT_GET
         || op == SYNC_OP_CLIPBOARD_GET
+        || op == SYNC_OP_CHAT_INPUT_GET
         // 300..399: WearablesCodec (3 read-only)
         || op == SYNC_OP_MENU_MOUNT_ENTITY
         || op == SYNC_OP_ATTR_VALUE
@@ -1494,6 +1495,7 @@ priv fn rt_host_sync_op_is_mutating(op: u32) -> bool {
         || op == SYNC_OP_DEBUG_CLEAR_SLOT
         || op == SYNC_OP_CLIENT_OPTION_INT_SET
         || op == SYNC_OP_CLIPBOARD_SET
+        || op == SYNC_OP_CHAT_INPUT_SET
         // 300..399: WearablesCodec (11 mutating)
         || op == SYNC_OP_ATTACHMENTS_SET
         || op == SYNC_OP_EQUIP_OVERRIDE

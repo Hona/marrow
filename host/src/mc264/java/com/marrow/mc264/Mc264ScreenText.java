@@ -1,5 +1,7 @@
 package com.marrow.mc264;
 
+import com.marrow.hostcore.DebugScreenCodec;
+import com.marrow.hostcore.HostCallCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.HostDiagRing;
 import com.marrow.hostcore.HudBridgeCodec;
@@ -8,12 +10,15 @@ import com.mojang.blaze3d.platform.InputConstants;
 import java.lang.ref.WeakReference;
 import java.util.ArrayDeque;
 import java.util.WeakHashMap;
+import net.minecraft.SharedConstants;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.CommandSuggestions;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.MultiLineEditBox;
 import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractSignEditScreen;
 import net.minecraft.client.gui.screens.inventory.AnvilScreen;
@@ -33,7 +38,8 @@ import net.minecraft.world.level.block.entity.SignTextSlot;
 
 /**
  * Client-only vanilla text-entry screen mirror and action driver for {@code AnvilScreen},
- * {@code AbstractSignEditScreen} (standing, wall, and hanging signs), and {@code BookEditScreen}.
+ * {@code AbstractSignEditScreen} (standing, wall, and hanging signs), {@code BookEditScreen},
+ * and {@code ChatScreen} (including {@code InBedChatScreen}).
  *
  * <p>Uses {@code Mc264Hooks.CLIENT_HOOKS} and public widget APIs with zero reflection. Listed in
  * {@code DedicatedServerTest.CLIENT_ONLY_ADAPTER_CLASSES} so the JVM never loads client GUI
@@ -238,6 +244,140 @@ public final class Mc264ScreenText {
             }
         }
         return applied;
+    }
+
+    /**
+     * Handles client-only synchronous {@code Input.chat_input} ({@code 213}) and
+     * {@code InputWrite.chat_input_set} ({@code 214}) upcalls on the client thread.
+     * Never sends or submits the chat message.
+     */
+    static int handleChatInputSyncCall(
+        Mc264Adapter ad,
+        Minecraft mc,
+        int op,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        return switch (op) {
+            case DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET -> handleChatInputGet(ad, mc, inLen, out, outCap);
+            case DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET -> handleChatInputSet(ad, mc, in, inLen, out, outCap);
+            default -> -1;
+        };
+    }
+
+    private static int handleChatInputGet(Mc264Adapter ad, Minecraft mc, int inLen, byte[] out, int outCap) {
+        if (inLen != 0 || out == null || Math.min(outCap, out.length) < HudBridgeCodec.CHAT_INPUT_HDR_BYTES) {
+            return -1;
+        }
+        if (ad == null || ad.isMarrowScreenOpen() || mc == null || !mc.isSameThread()
+            || mc.gui == null || mc.player == null) {
+            return HudBridgeCodec.encodeChatInput(out, outCap, false, null, 0);
+        }
+        Screen screen = mc.gui.screen();
+        if (!(screen instanceof ChatScreen) || !(screen instanceof ChatScreenAccess acc)) {
+            return HudBridgeCodec.encodeChatInput(out, outCap, false, null, 0);
+        }
+        return readChatInput(acc.marrow$getInput(), out, outCap);
+    }
+
+    /** Encodes the draft text and UTF-8 caret byte offset of {@code box} (or closed when {@code null}). */
+    static int readChatInput(EditBox box, byte[] out, int outCap) {
+        if (box == null) {
+            return HudBridgeCodec.encodeChatInput(out, outCap, false, null, 0);
+        }
+        String value = box.getValue();
+        if (value == null || value.length() > SharedConstants.MAX_CHAT_LENGTH) {
+            return HudBridgeCodec.encodeChatInput(out, outCap, false, null, 0);
+        }
+        return HudBridgeCodec.encodeChatInput(out, outCap, true, value, box.getCursorPosition());
+    }
+
+    private static int handleChatInputSet(
+        Mc264Adapter ad,
+        Minecraft mc,
+        byte[] in,
+        int inLen,
+        byte[] out,
+        int outCap
+    ) {
+        if (in == null || inLen < HudBridgeCodec.CHAT_INPUT_SET_HDR_BYTES || in.length < inLen
+            || out == null || outCap < 1 || out.length < 1) {
+            return -1;
+        }
+        long cursorU32 = Integer.toUnsignedLong(HostCallCodec.getLe32(in, 0));
+        long textLenU32 = Integer.toUnsignedLong(HostCallCodec.getLe32(in, 4));
+        if (textLenU32 != (long) (inLen - HudBridgeCodec.CHAT_INPUT_SET_HDR_BYTES)) {
+            return -1;
+        }
+        int textLen = (int) textLenU32;
+        if (ad == null || ad.isMarrowScreenOpen() || mc == null || !mc.isSameThread()
+            || mc.gui == null || mc.player == null || mc.player.connection == null) {
+            out[0] = 0;
+            return 1;
+        }
+        Screen screen = mc.gui.screen();
+        if (!(screen instanceof ChatScreen) || !(screen instanceof ChatScreenAccess acc)) {
+            out[0] = 0;
+            return 1;
+        }
+        EditBox box = acc.marrow$getInput();
+        CommandSuggestions suggestions = acc.marrow$getCommandSuggestions();
+        // ChatScreen.onEdited dereferences commandSuggestions unconditionally.
+        if (box == null || suggestions == null) {
+            out[0] = 0;
+            return 1;
+        }
+        String text = HudBridgeCodec.decodeChatInputText(in, HudBridgeCodec.CHAT_INPUT_SET_HDR_BYTES, textLen);
+        if (text == null || !isAllowedVanillaChatText(text)) {
+            out[0] = 0;
+            return 1;
+        }
+        int utf16Cursor = HudBridgeCodec.utf8ToUtf16Cursor(
+            in, HudBridgeCodec.CHAT_INPUT_SET_HDR_BYTES, textLen, cursorU32);
+        out[0] = applyChatInput(box, suggestions, text, utf16Cursor) ? (byte) 1 : (byte) 0;
+        return 1;
+    }
+
+    /** Cross-checks {@code text} against vanilla {@link SharedConstants#MAX_CHAT_LENGTH} and {@link StringUtil#isAllowedChatCharacter(int)}. */
+    static boolean isAllowedVanillaChatText(String text) {
+        if (text == null || text.length() > SharedConstants.MAX_CHAT_LENGTH
+            || HudBridgeCodec.hasUnpairedSurrogate(text)) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            if (!StringUtil.isAllowedChatCharacter(text.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Updates {@code box}'s draft text and UTF-16 caret position without submitting chat.
+     * {@link EditBox#setValue(String)} fires {@code ChatScreen.onEdited} (clearing {@code isDraft}
+     * and refreshing {@code CommandSuggestions}); when the requested caret is before the end of
+     * {@code text}, moves the caret (clearing selection) and refreshes suggestions at that caret.
+     */
+    static boolean applyChatInput(EditBox box, CommandSuggestions suggestions, String text, int utf16Cursor) {
+        if (box == null || !isAllowedVanillaChatText(text)) {
+            return false;
+        }
+        int clamped = Math.clamp(utf16Cursor, 0, text.length());
+        if (clamped > 0 && clamped < text.length()
+            && Character.isHighSurrogate(text.charAt(clamped - 1))
+            && Character.isLowSurrogate(text.charAt(clamped))) {
+            clamped--;
+        }
+        box.setValue(text);
+        if (clamped != box.getCursorPosition()) {
+            box.moveCursorTo(clamped, false);
+            if (suggestions != null) {
+                suggestions.updateCommandInfo();
+            }
+        }
+        return text.equals(box.getValue());
     }
 
     /**

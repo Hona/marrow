@@ -141,6 +141,8 @@ pub const OP_INPUT_DEBUG_KEY_EVENT: u32 = 0x0119u32
 pub const OP_INPUT_TAKE_CAPTURED_LOOK: u32 = 0x011Au32
 /// Generated SDK vtable opcode for `OP_INPUT_WINDOW_FOCUSED`.
 pub const OP_INPUT_WINDOW_FOCUSED: u32 = 0x011Bu32
+/// Generated SDK vtable opcode for `OP_INPUT_CHAT_INPUT`.
+pub const OP_INPUT_CHAT_INPUT: u32 = 0x011Cu32
 /// Generated SDK vtable opcode for `OP_ASSETS_READ_ASSET`.
 pub const OP_ASSETS_READ_ASSET: u32 = 0x0201u32
 /// Generated SDK vtable opcode for `OP_ASSETS_LOCALIZE`.
@@ -1429,6 +1431,8 @@ pub const OP_INPUT_WRITE_KEYBIND_SAVE: u32 = 0x0B0Du32
 pub const OP_INPUT_WRITE_SET_PLAYER_INPUT_CAPTURE: u32 = 0x0B0Eu32
 /// Generated SDK vtable opcode for `OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY`.
 pub const OP_INPUT_WRITE_LOCAL_PLAYER_SET_VELOCITY: u32 = 0x0B0Fu32
+/// Generated SDK vtable opcode for `OP_INPUT_WRITE_CHAT_INPUT_SET`.
+pub const OP_INPUT_WRITE_CHAT_INPUT_SET: u32 = 0x0B10u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_CLICK`.
 pub const OP_MW_MENU_CLICK: u32 = 0x0C01u32
 /// Generated SDK vtable opcode for `OP_MW_MENU_BUTTON`.
@@ -1507,17 +1511,18 @@ pub const SDK_SERVICE_COUNT: u32 = 17u32
 pub const SDK_SCHEMA_PREFIX_TAG: u64 = 0x5344_4B31_0000_0000u64
 
 /// Total number of canonical SDK v3 opcodes across all services.
-pub const SDK_OP_COUNT: u32 = 748u32
+pub const SDK_OP_COUNT: u32 = 750u32
 
 /// Deterministic 64-bit FNV-1a fingerprint of the canonical SDK v3 service and opcode schema.
-pub const SDK_SCHEMA_HASH: u64 = 0x4D901B3A5CC7919Du64
+pub const SDK_SCHEMA_HASH: u64 = 0xC11DD59C5CF55AD0u64
 
 /// Per-service opcode counts formatted as a compact JSON array for `release.json` and registry `SDK1` matching.
-pub const SDK_OP_COUNTS_JSON: str = "[42,27,4,22,6,134,90,176,173,6,18,15,9,7,5,6,8]"
+pub const SDK_OP_COUNTS_JSON: str = "[42,28,4,22,6,134,90,176,173,6,18,16,9,7,5,6,8]"
 
 /// Returns `true` when `hash` equals `SDK_SCHEMA_HASH` or a verified additive ABI v4 prefix snapshot.
 pub fn is_compatible_sdk_schema_hash(hash: u64) -> bool {
     match hash {
+        0xC11DD59C5CF55AD0u64 => true,
         0x4D901B3A5CC7919Du64 => true,
         0x9D10D7F43F431ED2u64 => true,
         0x5961592EE06F8A13u64 => true,
@@ -1672,7 +1677,7 @@ pub fn op_local_index(op: u32) -> u32 {
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
         0u32 => 42u32,
-        1u32 => 27u32,
+        1u32 => 28u32,
         2u32 => 4u32,
         3u32 => 22u32,
         4u32 => 6u32,
@@ -1682,7 +1687,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         8u32 => 173u32,
         9u32 => 6u32,
         10u32 => 18u32,
-        11u32 => 15u32,
+        11u32 => 16u32,
         12u32 => 9u32,
         13u32 => 7u32,
         14u32 => 5u32,

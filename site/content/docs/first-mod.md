@@ -97,7 +97,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 | SDK v3 service | marrow.blood capability | What it unlocks |
 |---|---|---|
 | `marrow.Core` | Always granted | Tick/dt, version, logging, config reads, event context, command text and dynamic tab completions (`command_suggestions_set`), background jobs (`has_jobs: true`), server-only `terrain_preview_config` (`terrain_preview: true`, `.Gen`) |
-| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), logical actions (`action_down`, `action_raw_down`, `action_just_pressed`), raw `.Input` events (`raw_event`, `raw_events`, including `RawInputEvent.action_mask`), `view_angles`, `window_focused`, `screen_mouse_event`, pointer, scroll, typed chars |
+| `marrow.Input` | `.Input` | Keys (`key_down`, `key_just_pressed`), logical actions (`action_down`, `action_raw_down`, `action_just_pressed`), raw `.Input` events (`raw_event`, `raw_events`, including `RawInputEvent.action_mask`), `view_angles`, `window_focused`, `chat_input`, `screen_mouse_event`, pointer, scroll, typed chars |
 | `marrow.Assets` | `.Assets` | Read-only packaged asset slices, localization lookups, existence probes |
 | `marrow.Net` | `.Net` | Framed custom channel packets (`send_server`, `send_player`, `send_tracking`, `recv`) paced, cancellable `marrow:bulk` transfers (`bulk_*`, `peer_has_channel`, `link_stats`, `bulk_policy`, `share_allowed`), and optional encrypted lossy `marrow:udp` datagrams with TCP fallback (`send_lossy_server`, `send_lossy_player`, `recv_lossy`, `lossy_transport`) |
 | `marrow.Admin` | `.Host` | Server commands (`exec_cmd`) and their results (`exec_cmd_req`, `exec_cmd_take`), weather, time, broadcast chat |
@@ -107,7 +107,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 | `marrow.WorldWrite` | `.WorldWrite` | Mutate blocks (including batched `set_blocks`) and per-block biomes (`set_biome`), plain-text sign lines (`set_sign_text`), spawn entities, entity velocity, damage, sound, drops, player game mode (`player_set_game_mode`), using blocks as a player (`player_use_block`), inventories, temporary chunk tickets (`chunk_ticket`), storage ports |
 | `marrow.Save` | `.Save` (or `.WorldWrite`) | Per-world binary blobs (`save_blob`, `load_blob`), dirty mark, config writes |
 | `marrow.Data` | Any of `.WorldRead`, `.Assets`, `.Gen`, `.Machine` | Tags, recipe counts, definition IDs, canonical hashes, packed `.clot` sections, registry ID listings |
-| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), death/sleeping screen buttons (`respawn`, `leave_bed`), and sign/book editing (`sign_set_line`, `sign_done`, `book_set_page`, `book_done`) |
+| `marrow.InputWrite` | `.InputWrite` | Client-only logical action holds/clicks (`action_set_held`, `action_click`), local view turning (`turn_view`), death/sleeping screen buttons (`respawn`, `leave_bed`), sign/book editing (`sign_set_line`, `sign_done`, `book_set_page`, `book_done`), and open chat box draft editing without sending (`chat_input_set`) |
 | `marrow.MenuWrite` | `.MenuWrite` | Client-only open container menu clicks, buttons, recipe placement, merchant trade selection, and anvil rename (`menu_click`, `menu_button`, `menu_place_recipe`, `menu_select_trade`, `menu_rename`, `menu_cancel_quick_craft`, `menu_request_continue`, `menu_select_bundle_item`) |
 | `marrow.Audio` | `.Audio` | Client-only 48 kHz mono `i16` PCM streamed playback (`stream_open`, `stream_write`, `stream_place`, `stream_spread`, `stream_category`, `stream_queued`, `stream_close`); pair with `.AudioTick` to keep sound flowing during frame drops |
 | `marrow.Mic` | `.Mic` | Client-only 48 kHz mono `i16` PCM microphone capture (`mic_open`, `mic_close`, `mic_state`, `mic_read`, `mic_device`); pair with `.AudioTick` to read samples off the render thread |
@@ -116,7 +116,7 @@ Every mod receives `marrow.Core` automatically. Each of the other 16 SDK v3 serv
 
 ## 3. Test in memory with SimHost {#test}
 
-`marrow.SimHost` implements all 748 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
+`marrow.SimHost` implements all 750 opcodes across the 17 capability-split SDK v3 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `Ui`, `Gpu`, `WorldRead`, `WorldWrite`, `Save`, `Data`, `InputWrite`, `MenuWrite`, `Audio`, `Mic`, `Files`, `Cache`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.
 
 ```blood title=coords/tests.blood
 namespace coords

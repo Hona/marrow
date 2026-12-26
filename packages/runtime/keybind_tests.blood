@@ -485,3 +485,184 @@ test "issue_1040_raw_input_event_action_mask_wire_and_vtable" {
         assert down_b[0u64] == 1u8
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn kbt_chat_input_get_zero_alloc(bh: u64, slot: u32, out_addr: u64) -> i32 needs { sys.SysC } {
+    svc_dispatch_with_handles(
+        abi_vtable.SVC_INPUT,
+        abi_vtable.SVC_BIT_INPUT,
+        BMOD_SLOT_FLAG_ACTIVE,
+        0u64,
+        slot,
+        marrow.OP_INPUT_CHAT_INPUT,
+        0u64,
+        0u32,
+        out_addr,
+        780u32,
+        0u64,
+        bh,
+    )
+}
+
+test "issue_1098_chat_input_vtable_and_sync_gating" {
+    provide { sys.SysC, RtC, TltSyncSpySym } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let nb: HostBridge = HostBridge.new()
+        rt_slot_put<HostBridge>(bh, move nb)
+        let out_addr: u64 = RtC.mrt_alloc_zero(800u64)
+        let in_addr: u64 = RtC.mrt_alloc_zero(800u64)
+        let spy_mem: u64 = RtC.mrt_alloc_zero(64u64)
+        let saved_slot: u64 = RtC.mrt_slot_get(TLT_SYNC_SPY_SLOT)
+        RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, spy_mem)
+        defer {
+            RtC.mrt_slot_set(TLT_SYNC_SPY_SLOT, saved_slot)
+            RtC.mrt_free(spy_mem)
+            RtC.mrt_free(out_addr)
+            RtC.mrt_free(in_addr)
+            let _cur: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+        }
+        let slot: u32 = 2u32
+        let in_bit: u64 = abi_vtable.SVC_BIT_INPUT
+        let iw_bit: u64 = abi_vtable.SVC_BIT_INPUT_WRITE
+        let ui_bit: u64 = abi_vtable.SVC_BIT_UI
+        let out_buf: [u8; 780] = [0u8; 780]
+        let out1: [u8; 1] = [0u8; 1]
+
+        // Request: cursor = 4 (mid "é" in "hi é"), text = "hi é" (5 bytes).
+        let req_hi: [u8; 13] = [0u8; 13]
+        wire.put_u32_le(mut req_hi, 0u64, 4u32)
+        wire.put_u32_le(mut req_hi, 4u64, 5u32)
+        req_hi[8u64] = 'h'
+        req_hi[9u64] = 'i'
+        req_hi[10u64] = ' '
+        req_hi[11u64] = 0xC3u8
+        req_hi[12u64] = 0xA9u8
+        sys.SysC.msys_mem_write(in_addr, req_hi)
+
+        // 1. .Hud-only slot is denied both; .Input cannot write; .InputWrite cannot read.
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_BIT_CORE | ui_bit, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, out_addr, 780u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, in_bit, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        RtC.mrt_slot_caps_set(slot, iw_bit, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, out_addr, 780u32) == abi_vtable.SVC_ERR_DENIED
+
+        // 2. Malformed framing and short output buffers fail cleanly.
+        RtC.mrt_slot_caps_set(slot, in_bit | iw_bit, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, in_addr, 1u32, out_addr, 780u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, 0u64, 12u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, out_addr, 11u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 7u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 12u32, out_addr, 1u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 0u32) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 3. Offline bridge: closed by default, works without SVC_BIT_UI in host_caps_mask when opened.
+        assert kbt_chat_input_get_zero_alloc(bh, slot, out_addr) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..12u64])
+        assert marrow.decode_chat_input(out_buf[0u64..12u64]) is .None
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 0u8
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim.host_caps_mask = abi_vtable.SVC_BIT_CORE | in_bit | iw_bit
+            b_sl[0u64].sim.hud.chat_input = .Some(marrow.ChatInput { text: "init", cursor: 4u32 })
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 1u8
+        assert kbt_chat_input_get_zero_alloc(bh, slot, out_addr) == 17i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..17u64])
+        assert marrow.decode_chat_input(out_buf[0u64..17u64]) == .Some(marrow.ChatInput { text: "hi \u{00E9}", cursor: 3u32 })
+        // Short buffer for open draft returns SVC_ERR_TOO_SMALL.
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, out_addr, 16u32) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // 4. Server hook denied; dedicated server returns closed / false.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, out_addr, 780u32) == abi_vtable.SVC_ERR_DENIED
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == abi_vtable.SVC_ERR_DENIED
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+            b_sl[0u64].host_flags = wire.HOST_FLAG_SERVER
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT, 0u64, slot, marrow.OP_INPUT_CHAT_INPUT, 0u64, 0u32, out_addr, 780u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..12u64])
+        assert out_buf[0u64] == 0u8
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 0u8
+
+        // 5. Live host_sync_call_fn spy: GET is read-only, SET is mutating & clamps cursor,
+        //    invalid UTF-8 and >768 B requests return false without calling host,
+        //    and SIM_CMD_FORECAST blocks SET while allowing GET.
+        let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
+        assert spy_fn != 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_flags = 0u32
+            b_sl[0u64].host_sync_call_fn = spy_fn
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert kbt_chat_input_get_zero_alloc(bh, slot, out_addr) == 16i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf[0u64..16u64])
+        assert marrow.decode_chat_input(out_buf[0u64..16u64]) == .Some(marrow.ChatInput { text: "/tp ", cursor: 4u32 })
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_CHAT_INPUT_GET)
+
+        // Spy verifies clamped cursor == 3 for "hi é".
+        tlt_spy_reset(spy_mem)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 1u8
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_CHAT_INPUT_SET)
+
+        // Invalid UTF-8 does not invoke host sync call.
+        let bad_req: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0xC3u8, 0x28u8]
+        sys.SysC.msys_mem_write(in_addr, bad_req)
+        tlt_spy_reset(spy_mem)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 10u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 0u8
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // Oversized (>768 B) request is rejected in the >256 B header guard without calling host.
+        let over_hdr: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut over_hdr, 4u64, 769u32)
+        sys.SysC.msys_mem_write(in_addr, over_hdr)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 777u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 0u8
+        assert tlt_spy_read(spy_mem).0 == 0u64
+
+        // Forecast mode blocks SET while still allowing GET.
+        sys.SysC.msys_mem_write(in_addr, req_hi)
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].sim_cmd_mode = SIM_CMD_FORECAST
+            rt_box_put<HostBridge>(bh, move b_bx)
+        }
+        tlt_spy_reset(spy_mem)
+        assert mrt_svc_dispatch(abi_vtable.SVC_INPUT_WRITE, 0u64, slot, marrow.OP_INPUT_WRITE_CHAT_INPUT_SET, in_addr, 13u32, out_addr, 1u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out1)
+        assert out1[0u64] == 0u8
+        assert tlt_spy_read(spy_mem).0 == 0u64
+        assert kbt_chat_input_get_zero_alloc(bh, slot, out_addr) == 16i32
+        assert tlt_spy_read(spy_mem) == (1u64, SYNC_OP_CHAT_INPUT_GET)
+    }
+}

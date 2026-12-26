@@ -41,6 +41,10 @@ pub const SYNC_OP_DEBUG_TARGET: u32 = 208u32
 pub const SYNC_OP_CLIENT_OPTION_INT_GET: u32 = 209u32
 /// `CFG_HOST_SYNC_CALL` opcode: set bounded client integer option.
 pub const SYNC_OP_CLIENT_OPTION_INT_SET: u32 = 210u32
+/// `CFG_HOST_SYNC_CALL` opcode: read open vanilla `ChatScreen` draft text and UTF-8 cursor.
+pub const SYNC_OP_CHAT_INPUT_GET: u32 = 213u32
+/// `CFG_HOST_SYNC_CALL` opcode: replace open vanilla `ChatScreen` draft text and UTF-8 cursor.
+pub const SYNC_OP_CHAT_INPUT_SET: u32 = 214u32
 
 priv const DBG_MAX_PENDING_OPS: u64 = 128u64
 priv const DBG_MAX_REQ_BYTES: u32 = 1024u32
@@ -660,4 +664,112 @@ pub fn rt_dispatch_ui_debug_svc(
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_chat_input_is_dedicated_server(b: HostBridge, req_bit: u64) -> bool needs { sys.SysC } {
+    if (b.sim.host_caps_mask & req_bit) == 0u64 {
+        return true
+    }
+    if (b.host_flags & wire.HOST_FLAG_SERVER) != 0u32 {
+        return true
+    }
+    b.frame_addr != 0u64 && (raw_read_u32(b.frame_addr + wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SERVER) != 0u32
+}
+
+/// Dispatches `Input.chat_input` (`OP_INPUT_CHAT_INPUT`) for client hooks.
+/// Returns `SVC_ERR_DENIED` on `.Server` hooks and a `12`-byte closed response on dedicated
+/// servers or when no chat screen is open on the client thread.
+@budget(max_heap_allocs: 0)
+pub fn rt_dispatch_input_chat_input(
+    bh: u64,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+    if out_cap.to_u64() < marrow.CHAT_INPUT_HDR_WIRE_BYTES { return abi_vtable.SVC_ERR_TOO_SMALL }
+    let buf: [u8; 780] = [0u8; 780]
+    let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+    let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+    if b_sl[0u64].is_server_hook {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        return abi_vtable.SVC_ERR_DENIED
+    }
+    if rt_chat_input_is_dedicated_server(b_sl[0u64], abi_vtable.SVC_BIT_INPUT) {
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let n: u64 = marrow.encode_chat_input_none(mut buf)
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..n])
+    }
+    let ctx: HostSyncCtx = rt_host_sync_ctx(b_sl[0u64])
+    if b_sl[0u64].frame_addr == 0u64 && ctx.fn_addr == 0u64 {
+        let n: u64 = match b_sl[0u64].sim.hud.chat_input {
+            .Some(ci) => {
+                let raw: [u8] = ci.text
+                marrow.encode_chat_input(mut buf, true, raw, ci.cursor)
+            },
+            .None => marrow.encode_chat_input_none(mut buf),
+        }
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let out_n: u64 = if n == 0u64 { marrow.encode_chat_input_none(mut buf) } else { n }
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..out_n])
+    }
+    rt_box_put<HostBridge>(bh, move b_bx)
+    if ctx.fn_addr == 0u64 {
+        let n: u64 = marrow.encode_chat_input_none(mut buf)
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..n])
+    }
+    let empty: [u8; 0] = []
+    let rc: i32 = rt_host_sync_call_read_ctx(ctx, SYNC_OP_CHAT_INPUT_GET, empty, mut buf)
+    if rc >= marrow.CHAT_INPUT_HDR_WIRE_BYTES.to_i32()
+        && rc.to_u64() <= marrow.CHAT_INPUT_MAX_WIRE_BYTES
+        && marrow.chat_input_wire_valid(buf[0u64..rc.to_u64()])
+    {
+        return svc_reply_bytes(out_ptr, out_cap, buf[0u64..rc.to_u64()])
+    }
+    let n: u64 = marrow.encode_chat_input_none(mut buf)
+    svc_reply_bytes(out_ptr, out_cap, buf[0u64..n])
+}
+
+/// Applies `InputWrite.chat_input_set` (`OP_INPUT_WRITE_CHAT_INPUT_SET`) after framing and
+/// server-hook/dedicated-server checks. Validates `raw` and clamps `cursor` to a UTF-8 boundary
+/// before calling `SYNC_OP_CHAT_INPUT_SET` (or updating `b.sim.hud.chat_input` when offline).
+pub fn rt_input_write_chat_input_set(
+    mut b: HostBridge,
+    raw: [u8],
+    cursor: u32,
+) -> bool needs { sys.SysC } {
+    if !marrow.chat_input_valid(raw) {
+        return false
+    }
+    let clamped: u32 = marrow.chat_input_clamp_cursor(raw, cursor)
+    let ctx: HostSyncCtx = rt_host_sync_ctx(b)
+    if b.frame_addr == 0u64 && ctx.fn_addr == 0u64 {
+        if ctx.sim_cmd_mode != SIM_CMD_LIVE {
+            rt_sim_sink_note_suppressed(ctx.sim_sink_handle)
+            return false
+        }
+        if b.sim.hud.chat_input.is_none() {
+            return false
+        }
+        let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return false }
+        b.sim.hud.chat_input = .Some(marrow.ChatInput { text: move text, cursor: clamped })
+        return true
+    }
+    if ctx.fn_addr == 0u64 {
+        return false
+    }
+    let n: u64 = raw.len()
+    let req: [u8; 776] = [0u8; 776]
+    wire.put_u32_le(mut req, 0u64, clamped)
+    wire.put_u32_le(mut req, 4u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        req[8u64 + i] = raw[i]
+        i += 1u64
+    }
+    let out1: [u8; 1] = [0u8; 1]
+    let rc: i32 = rt_host_sync_call_mut_ctx(ctx, SYNC_OP_CHAT_INPUT_SET, req[0u64..(8u64 + n)], mut out1)
+    rc == 1i32 && out1[0u64] == 1u8
 }

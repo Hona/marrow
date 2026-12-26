@@ -4784,7 +4784,8 @@ test "issue_351_sim_host_block_acks_and_codec" {
     }
 
     assert OP_WR_BLOCK_ACKS == 0x072Bu32
-    assert SDK_OP_COUNT == 748u32
+    assert SDK_OP_COUNT == 750u32
+    assert is_compatible_sdk_schema_hash(0x4D901B3A5CC7919Du64)
     assert is_compatible_sdk_schema_hash(0x9D10D7F43F431ED2u64)
     assert is_compatible_sdk_schema_hash(0x5961592EE06F8A13u64)
     assert is_compatible_sdk_schema_hash(0x44A96D16D03E532Bu64)
@@ -5468,4 +5469,198 @@ test "issue_1027_sim_host_set_blocks_and_codec" {
         assert WorldWrite.set_blocks(0i32, one_c, one_s) == 1u32
         assert WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 9u32
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_chat_input_zero_alloc_probe() -> bool {
+    let sample: [u8] = "a\u{00E9}\u{4E2D}\u{1F600}z"
+    // UTF-8: 'a'(0), é(1..3), 中(3..6), 😀(6..10), 'z'(10..11) => 11 bytes, 6 UTF-16 units.
+    if !chat_input_valid(sample) || !chat_input_valid("") {
+        return false
+    }
+    if chat_input_valid("a\nb") || chat_input_valid("a\rb") || chat_input_valid("a\tb")
+        || chat_input_valid("a\u{0000}b") || chat_input_valid("a\u{007F}b") || chat_input_valid("a\u{00A7}b")
+    {
+        return false
+    }
+    let bad_utf8: [u8; 2] = [0xC3u8, 0x28u8]
+    if chat_input_valid(bad_utf8) {
+        return false
+    }
+    if chat_input_clamp_cursor(sample, 0u32) != 0u32
+        || chat_input_clamp_cursor(sample, 1u32) != 1u32
+        || chat_input_clamp_cursor(sample, 2u32) != 1u32
+        || chat_input_clamp_cursor(sample, 3u32) != 3u32
+        || chat_input_clamp_cursor(sample, 4u32) != 3u32
+        || chat_input_clamp_cursor(sample, 5u32) != 3u32
+        || chat_input_clamp_cursor(sample, 6u32) != 6u32
+        || chat_input_clamp_cursor(sample, 7u32) != 6u32
+        || chat_input_clamp_cursor(sample, 9u32) != 6u32
+        || chat_input_clamp_cursor(sample, 10u32) != 10u32
+        || chat_input_clamp_cursor(sample, 11u32) != 11u32
+        || chat_input_clamp_cursor(sample, 0xFFFF_FFFFu32) != 11u32
+        || chat_input_clamp_cursor("", 5u32) != 0u32
+    {
+        return false
+    }
+    let buf: [u8; 780] = [0u8; 780]
+    let n0: u64 = encode_chat_input_none(mut buf)
+    if n0 != CHAT_INPUT_HDR_WIRE_BYTES || !chat_input_wire_valid(buf[0u64..n0]) {
+        return false
+    }
+    let n1: u64 = encode_chat_input(mut buf, true, sample, 8u32)
+    if n1 != 23u64 || !chat_input_wire_valid(buf[0u64..n1]) || wire.get_u32_le(buf, 4u64) != 6u32 {
+        return false
+    }
+    true
+}
+
+test "issue_1098_chat_input_codec_and_sim_host" {
+    assert OP_INPUT_CHAT_INPUT == 0x011Cu32
+    assert OP_INPUT_WRITE_CHAT_INPUT_SET == 0x0B10u32
+    assert CHAT_INPUT_MAX_CHARS == 256u32
+    assert CHAT_INPUT_MAX_BYTES == 768u64
+    assert CHAT_INPUT_HDR_WIRE_BYTES == 12u64
+    assert CHAT_INPUT_MAX_WIRE_BYTES == 780u64
+    assert v2t_chat_input_zero_alloc_probe()
+
+    // 256 UTF-16 code units: ASCII (256 B), BMP 3-byte (768 B), and 128 4-byte emoji (512 B).
+    let ascii256: std.bytes.Bytes = std.bytes.Bytes.with_capacity(257u64)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        ascii256.push_byte('x')
+        i += 1u64
+    }
+    assert chat_input_valid(ascii256.view_of())
+    ascii256.push_byte('x')
+    assert !chat_input_valid(ascii256.view_of())
+
+    let bmp256: std.bytes.Bytes = std.bytes.Bytes.with_capacity(771u64)
+    let j: u64 = 0u64
+    while j < 256u64 {
+        bmp256.push_byte(0xE4u8)
+        bmp256.push_byte(0xB8u8)
+        bmp256.push_byte(0xADu8)
+        j += 1u64
+    }
+    assert bmp256.len() == 768u64
+    assert chat_input_valid(bmp256.view_of())
+    let bmp_str: str = try { bmp256.to_str()? } catch { std.Malformed { .. } => "" }
+    assert bmp_str.len() == 768u64
+    bmp256.push_byte('a')
+    assert !chat_input_valid(bmp256.view_of())
+
+    let emoji128: std.bytes.Bytes = std.bytes.Bytes.with_capacity(513u64)
+    let k: u64 = 0u64
+    while k < 128u64 {
+        emoji128.push_byte(0xF0u8)
+        emoji128.push_byte(0x9Fu8)
+        emoji128.push_byte(0x98u8)
+        emoji128.push_byte(0x80u8)
+        k += 1u64
+    }
+    assert emoji128.len() == 512u64
+    assert chat_input_valid(emoji128.view_of())
+    emoji128.push_byte('!')
+    assert !chat_input_valid(emoji128.view_of())
+
+    // Wire encode/decode round-trip and malformed rejection.
+    let buf: [u8; 780] = [0u8; 780]
+    let short: [u8; 11] = [0u8; 11]
+    assert encode_chat_input_none(mut short) == 0u64
+    assert encode_chat_input(mut buf, true, ascii256.view_of(), 0u32) == 0u64
+    let nb: u64 = encode_chat_input(mut buf, true, bmp_str, 767u32)
+    assert nb == 780u64
+    assert decode_chat_input(buf[0u64..nb]) == .Some(ChatInput { text: bmp_str.clone(), cursor: 765u32 })
+    // Mid-codepoint cursor, out-of-range cursor, non-zero pad, bad present, and length mismatch fail closed.
+    wire.put_u32_le(mut buf, 4u64, 766u32)
+    assert !chat_input_wire_valid(buf[0u64..nb])
+    assert decode_chat_input(buf[0u64..nb]) is .None
+    wire.put_u32_le(mut buf, 4u64, 769u32)
+    assert !chat_input_wire_valid(buf[0u64..nb])
+    wire.put_u32_le(mut buf, 4u64, 765u32)
+    buf[1u64] = 1u8
+    assert !chat_input_wire_valid(buf[0u64..nb])
+    buf[1u64] = 0u8
+    buf[0u64] = 2u8
+    assert !chat_input_wire_valid(buf[0u64..nb])
+    buf[0u64] = 1u8
+    assert !chat_input_wire_valid(buf[0u64..(nb - 1u64)])
+    let n_closed: u64 = encode_chat_input(mut buf, false, "ignored", 3u32)
+    assert n_closed == 12u64
+    assert decode_chat_input(buf[0u64..n_closed]) is .None
+    wire.put_u32_le(mut buf, 4u64, 1u32)
+    assert !chat_input_wire_valid(buf[0u64..n_closed])
+    // Read wire accepts non-chat-allowed BMP chars already placed in EditBox (e.g. U+00A7) if valid UTF-8.
+    let n_sec: u64 = encode_chat_input(mut buf, true, "\u{00A7}a", 3u32)
+    assert n_sec == 15u64
+    assert decode_chat_input(buf[0u64..n_sec]) == .Some(ChatInput { text: "\u{00A7}a", cursor: 3u32 })
+
+    // SimHost parity, screen transitions, capability gating, and never-submits invariant.
+    let s = sim_new()
+    defer std.sync.Shared.release_mutex<SimState>(move s)
+    provide { SimHost(s) } {
+        assert Input.chat_input() is .None
+        assert !InputWrite.chat_input_set("hello", 5u32)
+    }
+    assert !sim_open_chat_input(s, "bad\nline", 0u32)
+    assert sim_chat_input(s) is .None
+    assert sim_open_chat_input(s, "at [pos]", 8u32)
+    provide { SimHost(s) } {
+        assert Ui.gui_screen_open()
+        assert Input.chat_input() == .Some(ChatInput { text: "at [pos]", cursor: 8u32 })
+        assert InputWrite.chat_input_set("at 10 64 -5", 99u32)
+        assert Input.chat_input() == .Some(ChatInput { text: "at 10 64 -5", cursor: 11u32 })
+        assert InputWrite.chat_input_set("a\u{1F600}b", 3u32)
+        assert Input.chat_input() == .Some(ChatInput { text: "a\u{1F600}b", cursor: 1u32 })
+        assert !InputWrite.chat_input_set("bad\u{00A7}x", 0u32)
+        assert !InputWrite.chat_input_set("bad\rx", 0u32)
+        assert Input.chat_input() == .Some(ChatInput { text: "a\u{1F600}b", cursor: 1u32 })
+        assert InputWrite.chat_input_set("", 0u32)
+        assert Input.chat_input() == .Some(ChatInput { text: "", cursor: 0u32 })
+    }
+    assert sim_pending_chat_count(s) == 0u64
+
+    // .Hud alone cannot read or write the chat box; .Input reads only; .InputWrite writes only.
+    assert sim_open_chat_input(s, "secret", 6u32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+    })
+    provide { SimHost(s) } {
+        assert Input.chat_input() is .None
+        assert !InputWrite.chat_input_set("nope", 0u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT
+    })
+    provide { SimHost(s) } {
+        assert Input.chat_input() == .Some(ChatInput { text: "secret", cursor: 6u32 })
+        assert !InputWrite.chat_input_set("nope", 0u32)
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_INPUT_WRITE
+    })
+    provide { SimHost(s) } {
+        assert Input.chat_input() is .None
+        assert InputWrite.chat_input_set("edited", 2u32)
+    }
+    assert sim_chat_input(s) == .Some(ChatInput { text: "edited", cursor: 2u32 })
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.host_caps_mask = abi_vtable.SVC_ALL_MASK
+    })
+
+    // Opening sign/book editor closes simulated chat input; closing chat input clears gui_screen_open.
+    sim_open_sign_editor(s, 0i32, 64i32, 0i32, true)
+    assert sim_chat_input(s) is .None
+    assert sim_open_chat_input(s, "draft", 5u32)
+    provide { SimHost(s) } {
+        assert Ui.sign_editor() is .None
+        assert !Ui.book_editor()
+    }
+    sim_close_chat_input(s)
+    assert sim_chat_input(s) is .None
+    provide { SimHost(s) } {
+        assert !Ui.gui_screen_open()
+    }
+    assert sim_pending_chat_count(s) == 0u64
 }

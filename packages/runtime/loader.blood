@@ -5133,6 +5133,8 @@ priv fn svc_dispatch_input(
         let focused: bool = rt_bridge_window_focused(b_sl_wf[0u64])
         rt_box_put<HostBridge>(bh, move b_bx_wf)
         svc_reply_bool(out_ptr, out_cap, focused)
+    } else if op == marrow.OP_INPUT_CHAT_INPUT {
+        rt_dispatch_input_chat_input(bh, in_bytes, out_ptr, out_cap)
     } else if op == marrow.OP_INPUT_DEBUG_KEY_EVENT {
         if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
         if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -5535,6 +5537,21 @@ priv fn svc_dispatch_input_write(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let ok: bool = rt_input_write_local_player_set_velocity(mut b_sl36[0u64], in_bytes, vx, vy, vz, flags)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_INPUT_WRITE_CHAT_INPUT_SET {
+        if in_bytes.len() < 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        let cursor: u32 = wire.get_u32_le(in_bytes, 0u64)
+        let tlen: u64 = wire.get_u32_le(in_bytes, 4u64).to_u64()
+        if tlen > in_bytes.len() - 8u64 || 8u64 + tlen != in_bytes.len() {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap > 0u32 && out_ptr == 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if rt_chat_input_is_dedicated_server(b_sl36[0u64], abi_vtable.SVC_BIT_INPUT_WRITE) {
+            return svc_reply_bool(out_ptr, out_cap, false)
+        }
+        let raw: [u8] = in_bytes[8u64..(8u64 + tlen)]
+        let ok: bool = rt_input_write_chat_input_set(mut b_sl36[0u64], raw, cursor)
         svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
@@ -12166,7 +12183,8 @@ priv fn svc_dispatch_with_handles_aux_raw(
     if (svc_id == abi_vtable.SVC_INPUT_WRITE
             && (op == marrow.OP_INPUT_WRITE_SIGN_SET_LINE
                 || op == marrow.OP_INPUT_WRITE_BOOK_SET_PAGE
-                || op == marrow.OP_INPUT_WRITE_BOOK_DONE))
+                || op == marrow.OP_INPUT_WRITE_BOOK_DONE
+                || op == marrow.OP_INPUT_WRITE_CHAT_INPUT_SET))
         || (svc_id == abi_vtable.SVC_MENU_WRITE && op == marrow.OP_MW_MENU_RENAME)
         || (svc_id == abi_vtable.SVC_UI && op == marrow.OP_UI_ADD_CLIENT_MESSAGE)
     {
@@ -12196,6 +12214,8 @@ priv fn svc_dispatch_with_handles_aux_raw(
             marrow.BOOK_PAGE_MAX_BYTES
         } else if op == marrow.OP_INPUT_WRITE_BOOK_DONE {
             marrow.BOOK_TITLE_MAX_BYTES
+        } else if op == marrow.OP_INPUT_WRITE_CHAT_INPUT_SET {
+            marrow.CHAT_INPUT_MAX_BYTES
         } else if op == marrow.OP_UI_ADD_CLIENT_MESSAGE {
             if !marrow.client_msg_kind_valid(hdr8[0u64])
                 || hdr8[1u64] != 0u8

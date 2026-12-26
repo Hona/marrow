@@ -1002,7 +1002,7 @@ pub const ACTION_COUNT: u32 = 21u32
 pub const ACTION_VALID_MASK: u32 = 0x1FFFFFu32
 
 /// Service `1` (`abi_vtable.SVC_INPUT`): keyboard, pointer, scroll, typed characters,
-/// active modifier keys, logical player action reads, local player view angles, and window focus.
+/// active modifier keys, logical player action reads, local player view angles, window focus, and open chat box reads.
 pub shareable service Input {
     /// Returns `true` while the given GLFW-compatible key code is held down.
     fn key_down(code: u32) -> bool
@@ -1095,6 +1095,13 @@ pub shareable service Input {
     /// In headless mode, mirrors simulated agent focus (`marrow.agent.sim_focus`) and is `false`
     /// otherwise. Returns `false` on a dedicated server; denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn window_focused() -> bool
+    /// Returns the current draft text and UTF-8-aligned caret byte offset of the open vanilla chat
+    /// box (`ChatScreen` or `InBedChatScreen`), or `.None` when no chat screen is open, while a
+    /// mod-owned `MarrowScreen` is open, off the client thread, or on a dedicated server.
+    ///
+    /// Gated on `.Input` (rather than `.Hud`) because reading the chat box exposes unsent text the
+    /// player is typing. Denied on `.Server` hooks with `SVC_ERR_DENIED`.
+    fn chat_input() -> Option<ChatInput>
 }
 
 /// Service `2` (`abi_vtable.SVC_ASSETS`): read-only pack asset reads, localization lookup,
@@ -2494,6 +2501,161 @@ pub fn book_title_valid(raw: [u8]) -> bool {
         return true
     }
     screen_text_valid(raw, BOOK_TITLE_MAX_CHARS, false, 1u32, true)
+}
+
+/// Maximum UTF-16 code units allowed in `InputWrite.chat_input_set` (`SharedConstants.MAX_CHAT_LENGTH`).
+pub const CHAT_INPUT_MAX_CHARS: u32 = 256u32
+/// Maximum UTF-8 bytes of any valid `ChatInput.text` string (`CHAT_INPUT_MAX_CHARS * 3`).
+pub const CHAT_INPUT_MAX_BYTES: u64 = 768u64
+/// Fixed header byte size of an `OP_INPUT_CHAT_INPUT` response (`present: u8, pad: [u8; 3], cursor: u32, text_len: u32`).
+pub const CHAT_INPUT_HDR_WIRE_BYTES: u64 = 12u64
+/// Maximum wire byte size of an `OP_INPUT_CHAT_INPUT` response (`CHAT_INPUT_HDR_WIRE_BYTES + CHAT_INPUT_MAX_BYTES`).
+pub const CHAT_INPUT_MAX_WIRE_BYTES: u64 = 780u64
+
+/// Snapshot of the open vanilla chat box (`ChatScreen` or `InBedChatScreen`) returned by `Input.chat_input`.
+@derive(Eq)
+pub struct ChatInput {
+    /// Current UTF-8 draft text in the chat box (at most `CHAT_INPUT_MAX_CHARS` UTF-16 code units).
+    pub text: str
+    /// Caret position as a UTF-8-aligned byte offset into `text` (`0..=text.len()`), matching `Ui.text_edit_cursor`.
+    pub cursor: u32
+}
+
+/// Returns `true` when `raw` is valid UTF-8 accepted by `InputWrite.chat_input_set` (at most
+/// `CHAT_INPUT_MAX_CHARS` UTF-16 code units, only `StringUtil.isAllowedChatCharacter` code points;
+/// rejects control characters including `'\n'` and `'\r'`, `DEL`, and `'§'`). Empty text is valid.
+@budget(max_heap_allocs: 0)
+pub fn chat_input_valid(raw: [u8]) -> bool {
+    screen_text_valid(raw, CHAT_INPUT_MAX_CHARS, false, 1u32, false)
+}
+
+/// Clamps `cursor` to the nearest valid UTF-8 boundary at or before `min(cursor, raw.len())`,
+/// matching `Ui.text_edit_set_cursor`.
+@budget(max_heap_allocs: 0)
+pub fn chat_input_clamp_cursor(raw: [u8], cursor: u32) -> u32 {
+    let n: u64 = raw.len()
+    let pos: u64 = if cursor.to_u64() > n { n } else { cursor.to_u64() }
+    if pos < n {
+        while pos > 0u64 && (raw[pos] & 0xC0u8) == 0x80u8 {
+            pos -= 1u64
+        }
+    }
+    pos.to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_input_utf16_len_ok(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n > CHAT_INPUT_MAX_BYTES || !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let utf16: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = raw[i]
+        if b0 < 0x80u8 {
+            utf16 += 1u32
+            i += 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 {
+            utf16 += 1u32
+            i += 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 {
+            utf16 += 1u32
+            i += 3u64
+        } else {
+            utf16 += 2u32
+            i += 4u64
+        }
+        if utf16 > CHAT_INPUT_MAX_CHARS {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes a closed (`.None`) `OP_INPUT_CHAT_INPUT` response (`12` zero bytes).
+/// Returns `12` on success, or `0` when `out.len() < CHAT_INPUT_HDR_WIRE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_chat_input_none(mut out: [u8]) -> u64 {
+    if out.len() < CHAT_INPUT_HDR_WIRE_BYTES {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < CHAT_INPUT_HDR_WIRE_BYTES {
+        out[i] = 0u8
+        i += 1u64
+    }
+    CHAT_INPUT_HDR_WIRE_BYTES
+}
+
+/// Encodes an `OP_INPUT_CHAT_INPUT` response into `out` and returns the byte count written
+/// (`12` when `!present`, `12 + raw.len()` when `present`), or `0` when `out` is too small or
+/// `raw` is invalid UTF-8 or exceeds `CHAT_INPUT_MAX_CHARS` UTF-16 code units.
+/// Clamps `cursor` to a valid UTF-8 boundary at or before `min(cursor, raw.len())`.
+@budget(max_heap_allocs: 0)
+pub fn encode_chat_input(mut out: [u8], present: bool, raw: [u8], cursor: u32) -> u64 {
+    if !present {
+        return encode_chat_input_none(mut out)
+    }
+    if !chat_input_utf16_len_ok(raw) {
+        return 0u64
+    }
+    let n: u64 = raw.len()
+    let total: u64 = CHAT_INPUT_HDR_WIRE_BYTES + n
+    if out.len() < total {
+        return 0u64
+    }
+    out[0u64] = 1u8
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    wire.put_u32_le(mut out, 4u64, chat_input_clamp_cursor(raw, cursor))
+    wire.put_u32_le(mut out, 8u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        out[CHAT_INPUT_HDR_WIRE_BYTES + i] = raw[i]
+        i += 1u64
+    }
+    total
+}
+
+/// Returns `true` when `src` is a strictly well-formed `OP_INPUT_CHAT_INPUT` response (either a
+/// `12`-byte closed record or an open record with valid UTF-8 text of at most
+/// `CHAT_INPUT_MAX_CHARS` UTF-16 code units and a UTF-8-aligned `cursor <= text_len`).
+@budget(max_heap_allocs: 0)
+pub fn chat_input_wire_valid(src: [u8]) -> bool {
+    if src.len() < CHAT_INPUT_HDR_WIRE_BYTES {
+        return false
+    }
+    if src[1u64] != 0u8 || src[2u64] != 0u8 || src[3u64] != 0u8 {
+        return false
+    }
+    let cursor: u32 = wire.get_u32_le(src, 4u64)
+    let tlen: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    if src[0u64] == 0u8 {
+        return src.len() == CHAT_INPUT_HDR_WIRE_BYTES && cursor == 0u32 && tlen == 0u64
+    }
+    if src[0u64] != 1u8 || tlen > CHAT_INPUT_MAX_BYTES || CHAT_INPUT_HDR_WIRE_BYTES + tlen != src.len() {
+        return false
+    }
+    let raw: [u8] = src[CHAT_INPUT_HDR_WIRE_BYTES..(CHAT_INPUT_HDR_WIRE_BYTES + tlen)]
+    if !chat_input_utf16_len_ok(raw) {
+        return false
+    }
+    cursor.to_u64() <= tlen && chat_input_clamp_cursor(raw, cursor) == cursor
+}
+
+/// Decodes an `OP_INPUT_CHAT_INPUT` response. Returns `.None` when `src` is short, malformed,
+/// carries invalid UTF-8 or a non-boundary cursor, or encodes a closed chat screen.
+pub fn decode_chat_input(src: [u8]) -> Option<ChatInput> {
+    if !chat_input_wire_valid(src) || src[0u64] != 1u8 {
+        return .None
+    }
+    let cursor: u32 = wire.get_u32_le(src, 4u64)
+    let tlen: u64 = wire.get_u32_le(src, 8u64).to_u64()
+    let raw: [u8] = src[CHAT_INPUT_HDR_WIRE_BYTES..(CHAT_INPUT_HDR_WIRE_BYTES + tlen)]
+    let text: str = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => return .None }
+    .Some(ChatInput { text: move text, cursor })
 }
 
 /// Wire byte size of the `OP_UI_SIGN_EDITOR` response (`present: u8, front: u8, pad: u16, x: i32, y: i32, z: i32`).
@@ -6565,6 +6727,19 @@ pub shareable service InputWrite {
     /// when no local player is present. Never spoofs position packets; the server stays authoritative
     /// via `ServerGamePacketListenerImpl.handleMovePlayer`. Client-only; denied on `.Server` hooks.
     fn local_player_set_velocity(vx: f32, vy: f32, vz: f32, flags: u32) -> bool
+    /// Replaces the draft text and caret position of the currently open vanilla chat box
+    /// (`ChatScreen` or `InBedChatScreen`) on the client thread, clearing any selection and
+    /// refreshing command suggestions through `ChatScreen`'s edit responder.
+    ///
+    /// Never sends or submits the chat message and never closes the screen. `cursor` is a UTF-8
+    /// byte offset into `text` and is clamped to the nearest valid UTF-8 boundary at or before
+    /// `min(cursor, text.len())` (matching `Ui.text_edit_set_cursor`). Returns `false` without
+    /// changing the chat box when no chat screen is open, while a mod-owned `MarrowScreen` is open,
+    /// when `text` fails `chat_input_valid` (invalid UTF-8, over `CHAT_INPUT_MAX_CHARS` UTF-16
+    /// code units, control characters such as `'\n'` or `'\r'`, `DEL`, or `'§'`), when no client
+    /// connection is active, off the client thread, or on a dedicated server. Denied on `.Server`
+    /// hooks with `SVC_ERR_DENIED`.
+    fn chat_input_set(text: str, cursor: u32) -> bool
 }
 
 /// Service `12` (`abi_vtable.SVC_MENU_WRITE`, client-only, `.MenuWrite`): queued player-like

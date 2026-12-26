@@ -37,12 +37,13 @@ public final class DebugScreenCodecTest {
         testTelemetryAndRedaction();
         testEntriesSnapshot();
         testTargetAndRedaction();
+        testChatInputCodec();
         System.out.println("[DebugScreenCodecTest] PASS (" + checks + " checks)");
     }
 
     private static void testFlagsAndSoundParser() {
-        check(DebugScreenCodec.isDebugSyncOp(200) && DebugScreenCodec.isDebugSyncOp(212), "sync op range");
-        check(!DebugScreenCodec.isDebugSyncOp(199) && !DebugScreenCodec.isDebugSyncOp(213) && !DebugScreenCodec.isDebugSyncOp(HostCallCodec.HC_BLOCK_OPS_BASE) && !DebugScreenCodec.isDebugSyncOp(HostCallCodec.HC_BLOCK_TOOL_CHECK), "sync op outside");
+        check(DebugScreenCodec.isDebugSyncOp(200) && DebugScreenCodec.isDebugSyncOp(214), "sync op range");
+        check(!DebugScreenCodec.isDebugSyncOp(199) && !DebugScreenCodec.isDebugSyncOp(215) && !DebugScreenCodec.isDebugSyncOp(HostCallCodec.HC_BLOCK_OPS_BASE) && !DebugScreenCodec.isDebugSyncOp(HostCallCodec.HC_BLOCK_TOOL_CHECK), "sync op outside");
         check(DebugScreenCodec.isValidEntryFlags(DebugScreenCodec.ENTRY_FLAG_DEFAULT_IN_OVERLAY | DebugScreenCodec.ENTRY_FLAG_PREFER_LEFT), "valid left");
         check(!DebugScreenCodec.isValidEntryFlags(DebugScreenCodec.ENTRY_FLAG_PREFER_LEFT | DebugScreenCodec.ENTRY_FLAG_PREFER_RIGHT), "both sides rejected");
         check(!DebugScreenCodec.isValidEntryFlags(0x10), "reserved flag rejected");
@@ -229,5 +230,87 @@ public final class DebugScreenCodecTest {
         ByteBuffer bb = ByteBuffer.wrap(out, 0, n).order(ByteOrder.LITTLE_ENDIAN);
         checkEq(DebugScreenCodec.MDG1_MAGIC, bb.getInt(0), "MDG1 magic");
         checkEq(DebugScreenCodec.MDG1_HAS_BLOCK | DebugScreenCodec.MDG1_HAS_ENTITY, bb.getShort(6) & 0xFFFF, "MDG1 flags");
+    }
+
+    private static void testChatInputCodec() {
+        checkEq(213, DebugScreenCodec.SYNC_OP_CHAT_INPUT_GET, "SYNC_OP_CHAT_INPUT_GET");
+        checkEq(214, DebugScreenCodec.SYNC_OP_CHAT_INPUT_SET, "SYNC_OP_CHAT_INPUT_SET");
+        checkEq(256, HudBridgeCodec.CHAT_INPUT_MAX_CHARS, "CHAT_INPUT_MAX_CHARS");
+        checkEq(768, HudBridgeCodec.CHAT_INPUT_MAX_BYTES, "CHAT_INPUT_MAX_BYTES");
+        checkEq(12, HudBridgeCodec.CHAT_INPUT_HDR_BYTES, "CHAT_INPUT_HDR_BYTES");
+        checkEq(780, HudBridgeCodec.CHAT_INPUT_MAX_WIRE_BYTES, "CHAT_INPUT_MAX_WIRE_BYTES");
+
+        // Validation: ASCII, BMP 3-byte, surrogate pairs, disallowed chars, unpaired surrogates.
+        check(HudBridgeCodec.isValidChatInput(""), "empty valid");
+        check(HudBridgeCodec.isValidChatInput("a".repeat(256)), "256 ascii valid");
+        check(!HudBridgeCodec.isValidChatInput("a".repeat(257)), "257 ascii rejected");
+        String bmp256 = "\u4E2D".repeat(256);
+        check(HudBridgeCodec.isValidChatInput(bmp256), "256 bmp valid");
+        check(!HudBridgeCodec.isValidChatInput(bmp256 + "a"), "257 bmp rejected");
+        String emoji128 = "\uD83D\uDE00".repeat(128);
+        check(HudBridgeCodec.isValidChatInput(emoji128), "128 emoji (256 utf16) valid");
+        check(!HudBridgeCodec.isValidChatInput(emoji128 + "!"), "128 emoji + 1 rejected");
+        check(!HudBridgeCodec.isValidChatInput(null), "null rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\nb"), "newline rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\rb"), "cr rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\tb"), "tab rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\0b"), "nul rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\u007Fb"), "del rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\u00A7b"), "section sign rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\uD83Db"), "lone high surrogate rejected");
+        check(!HudBridgeCodec.isValidChatInput("a\uDE00b"), "lone low surrogate rejected");
+
+        byte[] badUtf8 = new byte[] { (byte) 0xC3, (byte) 0x28 };
+        check(HudBridgeCodec.decodeChatInputText(badUtf8, 0, badUtf8.length) == null, "malformed utf8 rejected");
+        byte[] bmpBytes = bmp256.getBytes(StandardCharsets.UTF_8);
+        checkEq(768, bmpBytes.length, "bmp256 768 bytes");
+        check(bmp256.equals(HudBridgeCodec.decodeChatInputText(bmpBytes, 0, bmpBytes.length)), "bmp256 decode");
+        check(HudBridgeCodec.decodeChatInputText(new byte[769], 0, 769) == null, "769 bytes rejected");
+
+        // UTF-16 <-> UTF-8 cursor conversions on "a" + U+00E9 + U+4E2D + U+1F600 + "z".
+        // UTF-16 indices: a=0, e=1, cjk=2, hi=3, lo=4, z=5, end=6
+        // UTF-8 offsets:  a=0, e=1..3, cjk=3..6, emoji=6..10, z=10..11, end=11
+        String mixed = "a\u00E9\u4E2D\uD83D\uDE00z";
+        byte[] mb = mixed.getBytes(StandardCharsets.UTF_8);
+        checkEq(11, mb.length, "mixed utf8 len");
+        checkEq(0, HudBridgeCodec.utf16ToUtf8Cursor(mixed, -5), "u16 -5 -> 0");
+        checkEq(0, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 0), "u16 0 -> 0");
+        checkEq(1, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 1), "u16 1 -> 1");
+        checkEq(3, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 2), "u16 2 -> 3");
+        checkEq(6, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 3), "u16 3 -> 6");
+        checkEq(6, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 4), "u16 4 mid-surrogate -> 6");
+        checkEq(10, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 5), "u16 5 -> 10");
+        checkEq(11, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 6), "u16 6 -> 11");
+        checkEq(11, HudBridgeCodec.utf16ToUtf8Cursor(mixed, 99), "u16 99 -> 11");
+
+        checkEq(0, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 0L), "u8 0 -> 0");
+        checkEq(1, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 1L), "u8 1 -> 1");
+        checkEq(1, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 2L), "u8 2 mid -> 1");
+        checkEq(2, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 3L), "u8 3 -> 2");
+        checkEq(2, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 5L), "u8 5 mid -> 2");
+        checkEq(3, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 6L), "u8 6 -> 3");
+        checkEq(3, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 9L), "u8 9 mid -> 3");
+        checkEq(5, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 10L), "u8 10 -> 5");
+        checkEq(6, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 11L), "u8 11 -> 6");
+        checkEq(6, HudBridgeCodec.utf8ToUtf16Cursor(mb, 0, mb.length, 0xFFFF_FFFFL), "u8 max -> 6");
+
+        // Wire encoding.
+        byte[] out = new byte[HudBridgeCodec.CHAT_INPUT_MAX_WIRE_BYTES];
+        checkEq(-1, HudBridgeCodec.encodeChatInput(out, 11, false, null, 0), "short closed buf");
+        checkEq(12, HudBridgeCodec.encodeChatInput(out, out.length, false, "x", 1), "closed len");
+        checkEq(0, out[0], "closed present=0");
+        checkEq(23, HudBridgeCodec.encodeChatInput(out, out.length, true, mixed, 4), "open mixed len");
+        ByteBuffer bb = ByteBuffer.wrap(out, 0, 23).order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(1, out[0], "open present=1");
+        checkEq(0, out[1] | out[2] | out[3], "open pad=0");
+        checkEq(6, bb.getInt(4), "open cursor=6");
+        checkEq(11, bb.getInt(8), "open text_len=11");
+        check(mixed.equals(new String(out, 12, 11, StandardCharsets.UTF_8)), "open text");
+        checkEq(-1, HudBridgeCodec.encodeChatInput(out, 22, true, mixed, 4), "short open buf");
+        checkEq(12, HudBridgeCodec.encodeChatInput(out, out.length, true, "a\uD83D", 1), "unpaired surrogate -> closed");
+        checkEq(0, out[0], "unpaired surrogate present=0");
+        checkEq(12, HudBridgeCodec.encodeChatInput(out, out.length, true, "a".repeat(257), 0), "over 256 -> closed");
+        checkEq(0, out[0], "over 256 present=0");
+        checkEq(780, HudBridgeCodec.encodeChatInput(out, out.length, true, bmp256, 256), "max 780 B");
     }
 }

@@ -2053,6 +2053,26 @@ priv fn mrt_tlt_sync_spy(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_
             sys.SysC.msys_mem_write(out_addr, r)
             return 4i32
         }
+        if op_u == SYNC_OP_CHAT_INPUT_GET && out_cap >= 16i32 {
+            let r: [u8; 16] = [0u8; 16]
+            let n: u64 = marrow.encode_chat_input(mut r, true, "/tp ", 4u32)
+            sys.SysC.msys_mem_write(out_addr, r[0u64..n])
+            return n.to_i32()
+        }
+        if op_u == SYNC_OP_CHAT_INPUT_SET && out_cap >= 1i32 {
+            let r: [u8; 1] = [0u8; 1]
+            if in_addr != 0u64 && in_len >= 8i32 {
+                let hdr: [u8; 8] = [0u8; 8]
+                sys.SysC.msys_mem_copy(in_addr, mut hdr)
+                let cur: u32 = wire.get_u32_le(hdr, 0u64)
+                let tlen: u64 = wire.get_u32_le(hdr, 4u64).to_u64()
+                if 8u64 + tlen == in_len.to_u64() && (tlen != 5u64 || cur == 3u32) {
+                    r[0u64] = 1u8
+                }
+            }
+            sys.SysC.msys_mem_write(out_addr, r)
+            return 1i32
+        }
         if op_u == SYNC_OP_SPAWN_ENTITY_NBT && out_cap >= 8i32 {
             let r: [u8; 8] = [0u8; 8]
             if in_addr != 0u64 && in_len >= 40i32 {
@@ -2160,7 +2180,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
         let spy_fn: u64 = std.ffi.CFn.raw(TltSyncSpySym.entry())
         assert spy_fn != 0u64
 
-        let read_ops: [u32; 83] = [
+        let read_ops: [u32; 84] = [
             SYNC_OP_ENDER_CHEST_SLOTS,
             SYNC_OP_XP_ORB_GET,
             SYNC_OP_ENTITY_DATA_GET,
@@ -2241,11 +2261,12 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_BLOCK_ENTITIES,
             HC_CONTAINER_NAME,
             SYNC_OP_CLIPBOARD_GET,
+            SYNC_OP_CHAT_INPUT_GET,
             SYNC_OP_SAMPLE_GEN_COLUMNS,
             SYNC_OP_CHUNK_STRUCTURE_REFS,
             SYNC_OP_READ_STAGED_BLOCKS,
         ]
-        let mut_ops: [u32; 135] = [
+        let mut_ops: [u32; 136] = [
             SYNC_OP_DAMAGE_PLAYER_ITEM,
             SYNC_OP_XP_ORB_SET,
             SYNC_OP_ENTITY_DATA_SET,
@@ -2353,6 +2374,7 @@ test "timeline_sim_sink_blocks_all_mutating_sync_ops_and_keeps_reads" {
             HC_CHUNK_TICKET,
             HC_ENTITY_PLAY_AMBIENT_SOUND,
             SYNC_OP_CLIPBOARD_SET,
+            SYNC_OP_CHAT_INPUT_SET,
             SYNC_OP_EXPLODE,
             SYNC_OP_WRITE_CHUNK_SECTION,
             SYNC_OP_SET_WORLD_SPAWN,

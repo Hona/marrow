@@ -3475,6 +3475,17 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.window_focused
         })
     }
+    fn chat_input() -> Option<ChatInput> {
+        std.sync.Shared.with_mutex<SimState, Option<ChatInput>>(s, |mut st: SimState| -> Option<ChatInput> {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
+                return .None
+            }
+            match st.hud.chat_input {
+                .Some(ci) => .Some(ChatInput { text: ci.text.clone(), cursor: ci.cursor }),
+                .None => .None,
+            }
+        })
+    }
     fn debug_key_event() -> Option<DebugKeyEvent> {
         std.sync.Shared.with_mutex<SimState, Option<DebugKeyEvent>>(s, |mut st: SimState| -> Option<DebugKeyEvent> {
             if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT) == 0u64 {
@@ -11475,7 +11486,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             st.hud.sign_editor = .None
             st.hud.sign_editor_done = true
-            if st.menu_info.is_none() && !st.hud.book_editor_open {
+            if st.menu_info.is_none() && !st.hud.book_editor_open && st.hud.chat_input.is_none() {
                 st.gui_screen_open = false
             }
             true
@@ -11531,7 +11542,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             st.hud.book_editor_open = false
             st.hud.book_editor_done = true
-            if st.menu_info.is_none() && st.hud.sign_editor.is_none() {
+            if st.menu_info.is_none() && st.hud.sign_editor.is_none() && st.hud.chat_input.is_none() {
                 st.gui_screen_open = false
             }
             true
@@ -11640,6 +11651,24 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 return false
             }
             sim_local_player_set_velocity_locked(mut st.client_media, vx, vy, vz, flags)
+        })
+    }
+    fn chat_input_set(text: str, cursor: u32) -> bool {
+        let raw: [u8] = text
+        if !chat_input_valid(raw) {
+            return false
+        }
+        let clamped: u32 = chat_input_clamp_cursor(raw, cursor)
+        let copy: str = text.clone()
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_INPUT_WRITE) == 0u64 {
+                return false
+            }
+            if st.hud.chat_input.is_none() {
+                return false
+            }
+            st.hud.chat_input = .Some(ChatInput { text: copy.clone(), cursor: clamped })
+            true
         })
     }
     fn keybind_save() -> bool {
@@ -13054,6 +13083,7 @@ pub fn sim_set_menu(
         }
         st.hud.sign_editor = .None
         st.hud.book_editor_open = false
+        st.hud.chat_input = .None
         st.menu_info = .Some(info)
         st.menu_slots = move s_copy
         st.menu_carried = carried
@@ -13331,6 +13361,7 @@ pub fn sim_clear_client_hud(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.hud.server_address.clear()
         st.hud.sign_editor = .None
         st.hud.book_editor_open = false
+        st.hud.chat_input = .None
     })
 }
 
@@ -13706,6 +13737,7 @@ priv fn sim_trim_ascii_str(s: str) -> str {
 pub fn sim_open_sign_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>, x: i32, y: i32, z: i32, front: bool) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.hud.book_editor_open = false
+        st.hud.chat_input = .None
         st.hud.sign_editor = .Some((x, y, z, front))
         st.hud.sign_editor_lines.clear()
         let i: u32 = 0u32
@@ -13722,7 +13754,7 @@ pub fn sim_open_sign_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>, x: i32
 pub fn sim_close_sign_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.hud.sign_editor = .None
-        if st.menu_info.is_none() && !st.hud.book_editor_open {
+        if st.menu_info.is_none() && !st.hud.book_editor_open && st.hud.chat_input.is_none() {
             st.gui_screen_open = false
         }
     })
@@ -13756,6 +13788,7 @@ pub fn sim_sign_editor_done(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> boo
 pub fn sim_open_book_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.hud.sign_editor = .None
+        st.hud.chat_input = .None
         st.hud.book_editor_open = true
         st.hud.book_editor_pages.clear()
         st.hud.book_editor_pages.push("")
@@ -13769,7 +13802,7 @@ pub fn sim_open_book_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
 pub fn sim_close_book_editor(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.hud.book_editor_open = false
-        if st.menu_info.is_none() && st.hud.sign_editor.is_none() {
+        if st.menu_info.is_none() && st.hud.sign_editor.is_none() && st.hud.chat_input.is_none() {
             st.gui_screen_open = false
         }
     })
@@ -13802,6 +13835,45 @@ pub fn sim_book_editor_title(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Op
 pub fn sim_book_editor_done(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool {
     std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
         st.hud.book_editor_done
+    })
+}
+
+/// Opens a simulated vanilla chat box (`ChatScreen`) with draft `text` and UTF-8 byte-offset
+/// `cursor` (clamped to a valid UTF-8 boundary), closing any open simulated sign or book editor.
+/// Returns `false` without changing state when `text` fails `chat_input_valid`.
+pub fn sim_open_chat_input(s: std.sync.Shared<std.sync.Mutex<SimState>>, text: str, cursor: u32) -> bool {
+    let raw: [u8] = text
+    if !chat_input_valid(raw) {
+        return false
+    }
+    let clamped: u32 = chat_input_clamp_cursor(raw, cursor)
+    let copy: str = text.clone()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.sign_editor = .None
+        st.hud.book_editor_open = false
+        st.hud.chat_input = .Some(ChatInput { text: copy.clone(), cursor: clamped })
+        st.gui_screen_open = true
+    })
+    true
+}
+
+/// Closes the simulated vanilla chat box on `s` without submitting its draft.
+pub fn sim_close_chat_input(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.hud.chat_input = .None
+        if st.menu_info.is_none() && st.hud.sign_editor.is_none() && !st.hud.book_editor_open {
+            st.gui_screen_open = false
+        }
+    })
+}
+
+/// Returns the current simulated vanilla chat box draft and caret offset on `s`, or `.None` when closed.
+pub fn sim_chat_input(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> Option<ChatInput> {
+    std.sync.Shared.with_mutex<SimState, Option<ChatInput>>(s, |mut st: SimState| -> Option<ChatInput> {
+        match st.hud.chat_input {
+            .Some(ci) => .Some(ChatInput { text: ci.text.clone(), cursor: ci.cursor }),
+            .None => .None,
+        }
     })
 }
 
