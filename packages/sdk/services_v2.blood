@@ -4063,6 +4063,20 @@ pub shareable service WorldRead {
     /// entities (including `ZombieVillager` and `WanderingTrader`), null/invalid/unknown/removed
     /// entities, client hooks, remote sessions, off-thread calls, or stopping/stopped servers.
     fn villager_restock(entity: ai.EntityId) -> Option<VillagerRestock>
+    /// Returns the server-only remaining drop or cooldown timer for an already loaded `Chicken`
+    /// (`ENTITY_DROP_TIMER_EGG`, raw `Chicken.eggTime`), `Armadillo` (`ENTITY_DROP_TIMER_SCUTE`,
+    /// raw `Armadillo.scuteTime`), or `Sniffer` (`ENTITY_DROP_TIMER_SNIFF`, remaining
+    /// `MemoryModuleType.SNIFF_COOLDOWN` TTL) without reflection, chunk loads, writes, or NBT.
+    /// Returns raw ticks as `i64` with no narrowing or clamping, preserving a present `0`
+    /// separately from `.None`; callers apply their own baby, `Chicken.isChickenJockey()`,
+    /// `shouldDropLoot`, and range filters (vanilla only decrements `eggTime` on live, adult,
+    /// non-jockey chickens, and `scuteTime` can fall `<= 0` when `shouldDropLoot` is `false`).
+    /// For `Sniffer`, checks `Brain.hasMemoryValue(SNIFF_COOLDOWN)` before reading expiry and
+    /// returns `.None` when the memory is unregistered, absent, or non-expiring
+    /// (`MemorySlot.NEVER_EXPIRE`, `i64.MAX`). Also returns `.None` for unsupported entity types,
+    /// null/invalid/unknown/removed/stale handles, unpatched armadillos, client hooks, remote
+    /// sessions, off-thread calls, or stopping/stopped servers.
+    fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer>
     /// Copies up to `min(out.len(), ENTITY_MAX_EFFECTS)` active status effects (with category and
     /// visibility flags) for `entity` and returns the count written. Server-only on live hosts.
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32

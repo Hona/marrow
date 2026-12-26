@@ -2109,3 +2109,213 @@ test "issue_1159_runtime_entity_effects_ex_vtable_and_gates" {
         }
     }
 }
+
+priv shareable extern service Ei1160SyncMockSym {
+    @c_symbol("mrt_ei_1160_sync_mock")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+/// Stateless test-only C-ABI `CFG_HOST_SYNC_CALL` mock for `SYNC_OP_ENTITY_DROP_TIMER`.
+@c_fn("mrt_ei_1160_sync_mock")
+priv fn mrt_ei_1160_sync_mock(op: i32, in_addr: u64, in_len: i32, out_addr: u64, out_cap: i32) -> i32 {
+    provide { sys.SysC } {
+        if op != SYNC_OP_ENTITY_DROP_TIMER.to_i32() || in_addr == 0u64 || in_len != 8i32 || out_addr == 0u64 || out_cap < 10i32 {
+            return -2i32
+        }
+        let req: [u8; 8] = [0u8; 8]
+        sys.SysC.msys_mem_copy(in_addr, mut req)
+        let id_lo: u32 = wire.get_u32_le(req, 0u64)
+        let resp: [u8; 10] = [0u8; 10]
+        if id_lo == 1u32 {
+            let _ = marrow.encode_entity_drop_timer(mut resp, marrow.EntityDropTimer {
+                kind: marrow.ENTITY_DROP_TIMER_EGG, ticks: 6543i64,
+            })
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 10i32
+        }
+        if id_lo == 2u32 {
+            let _ = marrow.encode_entity_drop_timer(mut resp, marrow.EntityDropTimer {
+                kind: marrow.ENTITY_DROP_TIMER_SCUTE, ticks: 0i64,
+            })
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 10i32
+        }
+        if id_lo == 3u32 {
+            let _ = marrow.encode_entity_drop_timer(mut resp, marrow.EntityDropTimer {
+                kind: marrow.ENTITY_DROP_TIMER_SNIFF, ticks: 5_000_000_000i64,
+            })
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 10i32
+        }
+        if id_lo == 4u32 {
+            // Malformed: invalid kind = 9.
+            resp[0u64] = 1u8
+            resp[1u64] = 9u8
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 10i32
+        }
+        if id_lo == 5u32 {
+            // Malformed: short length.
+            resp[0u64] = 1u8
+            resp[1u64] = marrow.ENTITY_DROP_TIMER_EGG
+            sys.SysC.msys_mem_write(out_addr, resp[0u64..9u64])
+            return 9i32
+        }
+        if id_lo == 6u32 {
+            // Malformed: present = 2.
+            resp[0u64] = 2u8
+            resp[1u64] = marrow.ENTITY_DROP_TIMER_EGG
+            sys.SysC.msys_mem_write(out_addr, resp)
+            return 10i32
+        }
+        sys.SysC.msys_mem_write(out_addr, resp[0u64..1u64])
+        1i32
+    }
+}
+
+test "issue_1160_entity_drop_timer_runtime_dispatch" {
+    assert SYNC_OP_ENTITY_DROP_TIMER == 40u32
+    assert rt_host_sync_op_is_read_only(SYNC_OP_ENTITY_DROP_TIMER)
+    assert !rt_host_sync_op_is_mutating(SYNC_OP_ENTITY_DROP_TIMER)
+
+    provide { sys.SysC, RtC, Ei1160SyncMockSym } {
+        let prev_bh: u64 = RtC.mrt_slot_get(SLOT_BRIDGE)
+        let b0: HostBridge = HostBridge.new()
+        let bh: u64 = rt_slot_new_local<HostBridge>(move b0)
+        RtC.mrt_slot_set(SLOT_BRIDGE, bh)
+        defer {
+            RtC.mrt_slot_set(SLOT_BRIDGE, prev_bh)
+            let _drop_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        }
+
+        let slot_wr: u32 = 33u32
+        let slot_nocap: u32 = 34u32
+        let wr_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ
+        RtC.mrt_slot_caps_set(slot_wr, wr_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_nocap, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        defer {
+            RtC.mrt_slot_caps_set(slot_wr, 0u64, 0u32)
+            RtC.mrt_slot_caps_set(slot_nocap, 0u64, 0u32)
+        }
+
+        // Sim-mode RuntimeWorld.entity_despawn clears drop_timers, and present 0 stays .Some.
+        let sim_mob: ai.EntityId = ai.ENTITY_NULL
+        let sim_t0: marrow.EntityDropTimer = marrow.EntityDropTimer {
+            kind: marrow.ENTITY_DROP_TIMER_EGG, ticks: 0i64,
+        }
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            sim_mob = ai.EntityWorld.spawn(mut b_sl[0u64].sim.entities, 1u32, 0i32, 0.0f64, 64.0f64, 0.0f64, 0.2f32, 0.7f32, 4.0f32)
+            b_sl[0u64].sim.ei.drop_timers.insert(sim_mob.bits, sim_t0)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_drop_timer(sim_mob) == .Some(sim_t0)
+        }
+        provide { RuntimeWorld(bh) } {
+            assert RtWorld.entity_despawn(sim_mob)
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_drop_timer(sim_mob) is .None
+        }
+
+        let egg_id: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 1u64 }
+        let scute0_id: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 2u64 }
+        let sniff_id: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 3u64 }
+        let bad_kind: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 4u64 }
+        let bad_short: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 5u64 }
+        let bad_tag: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 6u64 }
+        let miss: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 9u64 }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, egg_id.bits)
+        let out9: [u8; 9] = [0u8; 9]
+        let out10: [u8; 10] = [0u8; 10]
+
+        // Capability, argument-length, and output-capacity checks.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_nocap, marrow.OP_WR_ENTITY_DROP_TIMER, req, mut out10) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DROP_TIMER, [0u8; 7], mut out10) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DROP_TIMER, [0u8; 9], mut out10) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DROP_TIMER, req, mut out9) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // Live world with unbound host_sync_call_fn returns absent (1 B, 0).
+        rt_sim_sink_reset()
+        defer rt_sim_sink_reset()
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].world_borrowed = true
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].host_sync_call_fn = 0u64
+        }
+        out10[0u64] = 9u8
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DROP_TIMER, req, mut out10) == 1i32
+        assert out10[0u64] == 0u8
+
+        // Bind mock sync call on live server hook.
+        let mock_fn: u64 = std.ffi.CFn.raw(Ei1160SyncMockSym.entry())
+        assert mock_fn != 0u64
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].host_sync_call_fn = mock_fn
+        }
+
+        let ctx_wr: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000u64, host_ctx: 0u64, mod_slot: slot_wr, granted_caps: wr_caps,
+        }
+        let exp_egg: marrow.EntityDropTimer = marrow.EntityDropTimer { kind: marrow.ENTITY_DROP_TIMER_EGG, ticks: 6543i64 }
+        let exp_scute0: marrow.EntityDropTimer = marrow.EntityDropTimer { kind: marrow.ENTITY_DROP_TIMER_SCUTE, ticks: 0i64 }
+        let exp_sniff: marrow.EntityDropTimer = marrow.EntityDropTimer { kind: marrow.ENTITY_DROP_TIMER_SNIFF, ticks: 5_000_000_000i64 }
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_drop_timer(egg_id) == .Some(exp_egg)
+                assert marrow.WorldRead.entity_drop_timer(scute0_id) == .Some(exp_scute0)
+                assert marrow.WorldRead.entity_drop_timer(sniff_id) == .Some(exp_sniff)
+                assert marrow.WorldRead.entity_drop_timer(bad_kind) is .None
+                assert marrow.WorldRead.entity_drop_timer(bad_short) is .None
+                assert marrow.WorldRead.entity_drop_timer(bad_tag) is .None
+                assert marrow.WorldRead.entity_drop_timer(miss) is .None
+                assert marrow.WorldRead.entity_drop_timer(ai.ENTITY_NULL) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_drop_timer(egg_id) == .Some(exp_egg)
+            assert marrow.WorldRead.entity_drop_timer(scute0_id) == .Some(exp_scute0)
+            assert marrow.WorldRead.entity_drop_timer(sniff_id) == .Some(exp_sniff)
+            assert marrow.WorldRead.entity_drop_timer(miss) is .None
+        }
+
+        // Live client hook: entity_drop_timer returns SVC_ERR_DENIED / .None.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = false
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DROP_TIMER, req, mut out10) == abi_vtable.SVC_ERR_DENIED
+        provide { marrow.VtableInvoker = LtMrtInvoker } {
+            provide { marrow.WorldRead = marrow.BmodWorldReadLayer(ctx_wr) } {
+                assert marrow.WorldRead.entity_drop_timer(egg_id) is .None
+            }
+        }
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_drop_timer(egg_id) is .None
+        }
+
+        // Remote session: entity_drop_timer is denied even when is_server_hook is true.
+        {
+            let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+            defer rt_box_put<HostBridge>(bh, move b_bx)
+            let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+            b_sl[0u64].is_server_hook = true
+            b_sl[0u64].mod_cfg.remote_session = true
+        }
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_READ, slot_wr, marrow.OP_WR_ENTITY_DROP_TIMER, req, mut out10) == abi_vtable.SVC_ERR_DENIED
+        provide { RuntimeWorldRead(bh) } {
+            assert marrow.WorldRead.entity_drop_timer(egg_id) is .None
+        }
+    }
+}

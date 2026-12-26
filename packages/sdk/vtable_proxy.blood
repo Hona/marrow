@@ -6481,6 +6481,11 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             sim_villager_restock_locked(st, entity)
         })
     }
+    fn entity_drop_timer(entity: ai.EntityId) -> Option<EntityDropTimer> {
+        std.sync.Shared.with_mutex<SimState, Option<EntityDropTimer>>(s, |mut st: SimState| -> Option<EntityDropTimer> {
+            sim_entity_drop_timer_locked(st, entity)
+        })
+    }
     fn entity_effects(entity: ai.EntityId, mut out: [EntityEffect]) -> u32 {
         let (cnt, buf): (u32, [EntityEffect; 64]) = std.sync.Shared.with_mutex<SimState, (u32, [EntityEffect; 64])>(
             s,
@@ -10086,6 +10091,7 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 let _ = st.ei.villager_restock.remove(resolved.bits)
                 let _ = st.ei.effects.remove(resolved.bits)
                 let _ = st.ei.effects_ex.remove(resolved.bits)
+                let _ = st.ei.drop_timers.remove(resolved.bits)
                 let _ht: u32 = sim_held_item_tint_remove_entity_locked(mut st.wearables, resolved.bits)
                 let _ = st.client_vfx.entity_ages.remove(resolved.bits)
             }

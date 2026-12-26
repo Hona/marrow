@@ -42,6 +42,8 @@ pub const SYNC_OP_VILLAGER_INFO: u32 = 37u32
 pub const SYNC_OP_VILLAGER_RESTOCK: u32 = 38u32
 /// Synchronous host upcall opcode: read server-only active `LivingEntity` effects with exact category and monotonic timing.
 pub const SYNC_OP_ENTITY_EFFECTS_EX: u32 = 39u32
+/// Synchronous host upcall opcode: read server-only `Chicken`/`Armadillo`/`Sniffer` drop or sniff cooldown timer.
+pub const SYNC_OP_ENTITY_DROP_TIMER: u32 = 40u32
 
 /// Runtime implementation of `Ui.display_item_activation` (client-only).
 pub fn rtu_display_item_activation(mut b: HostBridge, item_hash: u64, meta_id: u32) -> bool needs { sys.SysC } {
@@ -138,6 +140,22 @@ pub fn rtw_villager_restock(b: HostBridge, entity: ai.EntityId) -> Option<marrow
         return marrow.decode_villager_restock(resp)
     }
     marrow.sim_villager_restock_locked(b.sim, entity)
+}
+
+/// Runtime implementation of `WorldRead.entity_drop_timer` (server-only on live hosts).
+@budget(max_heap_allocs: 0)
+pub fn rtw_entity_drop_timer(b: HostBridge, entity: ai.EntityId) -> Option<marrow.EntityDropTimer> needs { sys.SysC } {
+    if ai.EntityId.is_null(entity) { return .None }
+    if rt_bridge_uses_live_world(b) {
+        if !b.is_server_hook || b.mod_cfg.remote_session || b.host_sync_call_fn == 0u64 { return .None }
+        let req: [u8; 8] = [0u8; 8]
+        wire.put_u64_le(mut req, 0u64, entity.bits)
+        let resp: [u8; 10] = [0u8; 10]
+        let rc: i32 = rt_host_sync_call_read(b, SYNC_OP_ENTITY_DROP_TIMER, req, mut resp)
+        if rc != 10i32 { return .None }
+        return marrow.decode_entity_drop_timer(resp)
+    }
+    marrow.sim_entity_drop_timer_locked(b.sim, entity)
 }
 
 /// Runtime implementation of `WorldRead.entity_effects`.
@@ -709,6 +727,27 @@ priv fn svc_wr_entity_inspect(
         let buf: [u8; 22] = [0u8; 22]
         if r is .Some(v) {
             if marrow.encode_villager_restock(mut buf, v) {
+                return svc_reply_bytes(out_ptr, out_cap, buf)
+            }
+        }
+        svc_reply_bytes(out_ptr, out_cap, buf[0u64..1u64])
+    } else if op == marrow.OP_WR_ENTITY_DROP_TIMER {
+        if in_bytes.len() != marrow.ENTITY_DROP_TIMER_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 10u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let eid: ai.EntityId = ai.EntityId { bits: wire.get_u64_le(in_bytes, 0u64) }
+        let b_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
+        let b_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_bx)
+        if rt_bridge_uses_live_world(b_sl[0u64])
+            && (!b_sl[0u64].is_server_hook || b_sl[0u64].mod_cfg.remote_session)
+        {
+            rt_box_put<HostBridge>(bh, move b_bx)
+            return abi_vtable.SVC_ERR_DENIED
+        }
+        let r: Option<marrow.EntityDropTimer> = rtw_entity_drop_timer(b_sl[0u64], eid)
+        rt_box_put<HostBridge>(bh, move b_bx)
+        let buf: [u8; 10] = [0u8; 10]
+        if r is .Some(v) {
+            if marrow.encode_entity_drop_timer(mut buf, v) {
                 return svc_reply_bytes(out_ptr, out_cap, buf)
             }
         }

@@ -1208,6 +1208,8 @@ pub struct SimEntityInspectState {
     pub villager_info: Map<u64, VillagerInfo>
     /// Simulated `VillagerRestock` snapshots keyed by `EntityId.bits`.
     pub villager_restock: Map<u64, VillagerRestock>
+    /// Simulated `EntityDropTimer` snapshots keyed by `EntityId.bits`.
+    pub drop_timers: Map<u64, EntityDropTimer>
     /// Simulated `EntityEffect` lists keyed by `EntityId.bits`.
     pub effects: Map<u64, Vec<EntityEffect>>
     /// Simulated `EntityEffectEx` lists keyed by `EntityId.bits`.
@@ -1263,6 +1265,7 @@ pub fn SimEntityInspectState.new() -> SimEntityInspectState {
         eye_heights: Map.new<u64, f32>(),
         villager_info: Map.new<u64, VillagerInfo>(),
         villager_restock: Map.new<u64, VillagerRestock>(),
+        drop_timers: Map.new<u64, EntityDropTimer>(),
         effects: Map.new<u64, Vec<EntityEffect>>(),
         effects_ex: Map.new<u64, Vec<EntityEffectEx>>(),
         display_names: Map.new<u64, str>(),
@@ -1877,6 +1880,109 @@ pub fn sim_set_villager_restock(
             .Some(v) => { st.ei.villager_restock.insert(resolved.bits, v) },
             .None => { let _ = st.ei.villager_restock.remove(resolved.bits) },
         }
+    })
+}
+
+/// Wire byte length of an `OP_WR_ENTITY_DROP_TIMER` request (`entity: u64` LE).
+pub const ENTITY_DROP_TIMER_REQ_WIRE_BYTES: u64 = 8u64
+/// Wire byte length of a present `OP_WR_ENTITY_DROP_TIMER` response
+/// (`present: u8`, `kind: u8`, `ticks: i64` LE).
+pub const ENTITY_DROP_TIMER_RESP_WIRE_BYTES: u64 = 10u64
+/// `EntityDropTimer.kind` for `Chicken.eggTime` (raw signed `int` widened to `i64`).
+pub const ENTITY_DROP_TIMER_EGG: u8 = 1u8
+/// `EntityDropTimer.kind` for `Armadillo.scuteTime` (raw signed `int` widened to `i64`).
+pub const ENTITY_DROP_TIMER_SCUTE: u8 = 2u8
+/// `EntityDropTimer.kind` for `Sniffer` `MemoryModuleType.SNIFF_COOLDOWN` remaining expiry ticks.
+pub const ENTITY_DROP_TIMER_SNIFF: u8 = 3u8
+
+/// Server-only remaining drop or cooldown timer snapshot for an already loaded `Chicken`,
+/// `Armadillo`, or `Sniffer`, returned by `WorldRead.entity_drop_timer`.
+@derive(Copy, Eq)
+pub struct EntityDropTimer {
+    /// Timer kind: `ENTITY_DROP_TIMER_EGG` (`1`), `ENTITY_DROP_TIMER_SCUTE` (`2`), or
+    /// `ENTITY_DROP_TIMER_SNIFF` (`3`).
+    pub kind: u8
+    /// Raw remaining ticks as a signed 64-bit integer with no narrowing or clamping. A present `0`
+    /// is distinct from `.None`. `Chicken.eggTime` and `Armadillo.scuteTime` are widened from
+    /// signed 32-bit `int` without filtering babies, dead mobs, `Chicken.isChickenJockey()`, or
+    /// `Armadillo.shouldDropLoot` (so values may be `<= 0`). `Sniffer` carries the full 64-bit
+    /// `Brain.getTimeUntilExpiry(MemoryModuleType.SNIFF_COOLDOWN)` when present and expiring.
+    pub ticks: i64
+}
+
+/// Returns `true` when `kind` is one of `ENTITY_DROP_TIMER_EGG`, `ENTITY_DROP_TIMER_SCUTE`, or
+/// `ENTITY_DROP_TIMER_SNIFF`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_entity_drop_timer_kind(kind: u8) -> bool {
+    kind == ENTITY_DROP_TIMER_EGG || kind == ENTITY_DROP_TIMER_SCUTE || kind == ENTITY_DROP_TIMER_SNIFF
+}
+
+/// Encodes a present 10-byte `OP_WR_ENTITY_DROP_TIMER` response into `out`.
+/// Returns `false` when `out.len() < ENTITY_DROP_TIMER_RESP_WIRE_BYTES` or `t.kind` is invalid.
+@budget(max_heap_allocs: 0)
+pub fn encode_entity_drop_timer(mut out: [u8], t: EntityDropTimer) -> bool {
+    if out.len() < ENTITY_DROP_TIMER_RESP_WIRE_BYTES || !is_valid_entity_drop_timer_kind(t.kind) {
+        return false
+    }
+    out[0u64] = 1u8
+    out[1u64] = t.kind
+    wire.put_i64_le(mut out, 2u64, t.ticks)
+    true
+}
+
+/// Decodes a 10-byte `OP_WR_ENTITY_DROP_TIMER` response. Returns `.None` when absent, wrong length,
+/// `present != 1`, or `kind` is outside `ENTITY_DROP_TIMER_EGG..=ENTITY_DROP_TIMER_SNIFF`.
+@budget(max_heap_allocs: 0)
+pub fn decode_entity_drop_timer(src: [u8]) -> Option<EntityDropTimer> {
+    if src.len() != ENTITY_DROP_TIMER_RESP_WIRE_BYTES || src[0u64] != 1u8 {
+        return .None
+    }
+    let kind: u8 = src[1u64]
+    if !is_valid_entity_drop_timer_kind(kind) {
+        return .None
+    }
+    .Some(EntityDropTimer {
+        kind,
+        ticks: wire.get_i64_le(src, 2u64),
+    })
+}
+
+/// Reads simulated `EntityDropTimer` for `entity` from a locked `SimState`.
+@budget(max_heap_allocs: 0)
+pub fn sim_entity_drop_timer_locked(st: SimState, entity: ai.EntityId) -> Option<EntityDropTimer> {
+    if ai.EntityId.is_null(entity) { return .None }
+    let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+    if ai.EntityId.is_null(resolved) { return .None }
+    st.ei.drop_timers.lookup(resolved.bits)
+}
+
+/// Sets the simulated `EntityDropTimer` returned by `WorldRead.entity_drop_timer` for `entity`.
+/// Preserves a present `ticks == 0` (and negative or `> i32.MAX` values) separately from `.None`.
+/// Ignores null/unresolvable handles and invalid `timer.kind` values. Cleared automatically on
+/// `WorldWrite.entity_despawn`.
+pub fn sim_set_entity_drop_timer(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+    timer: EntityDropTimer,
+) {
+    if ai.EntityId.is_null(entity) || !is_valid_entity_drop_timer_kind(timer.kind) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        st.ei.drop_timers.insert(resolved.bits, timer)
+    })
+}
+
+/// Removes the simulated `EntityDropTimer` returned by `WorldRead.entity_drop_timer` for `entity`.
+pub fn sim_clear_entity_drop_timer(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    entity: ai.EntityId,
+) {
+    if ai.EntityId.is_null(entity) { return }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let resolved: ai.EntityId = sim_resolve_entity_locked(st, entity)
+        if ai.EntityId.is_null(resolved) { return }
+        let _ = st.ei.drop_timers.remove(resolved.bits)
     })
 }
 

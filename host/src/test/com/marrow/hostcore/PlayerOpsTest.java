@@ -505,6 +505,55 @@ public final class PlayerOpsTest {
         checkEq(-1, PlayerOpsCodec.encodeVillagerRestock(rb, Integer.MAX_VALUE, 22, false, 0, 0L, 0L), "restock overflow");
     }
 
+    private static void testEntityDropTimerSyncCodec() {
+        checkEq(40, PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER, "SYNC_OP_ENTITY_DROP_TIMER == 40");
+        checkEq(8, PlayerOpsCodec.ENTITY_DROP_TIMER_REQ_BYTES, "drop timer req == 8");
+        checkEq(10, PlayerOpsCodec.ENTITY_DROP_TIMER_RESP_BYTES, "drop timer resp == 10");
+        checkEq(1, PlayerOpsCodec.ENTITY_DROP_TIMER_EGG, "ENTITY_DROP_TIMER_EGG == 1");
+        checkEq(2, PlayerOpsCodec.ENTITY_DROP_TIMER_SCUTE, "ENTITY_DROP_TIMER_SCUTE == 2");
+        checkEq(3, PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, "ENTITY_DROP_TIMER_SNIFF == 3");
+        check(PlayerOpsCodec.isPlayerSyncOp(PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER), "40 in player sync op range");
+        check(!PlayerOpsCodec.isValidEntityDropTimerKind(0), "kind 0 invalid");
+        check(PlayerOpsCodec.isValidEntityDropTimerKind(1), "kind 1 valid");
+        check(PlayerOpsCodec.isValidEntityDropTimerKind(2), "kind 2 valid");
+        check(PlayerOpsCodec.isValidEntityDropTimerKind(3), "kind 3 valid");
+        check(!PlayerOpsCodec.isValidEntityDropTimerKind(4), "kind 4 invalid");
+        check(!PlayerOpsCodec.isValidEntityDropTimerKind(-1), "kind -1 invalid");
+        check(!PlayerOpsCodec.isValidEntityDropTimerKind(257), "kind 257 invalid");
+
+        byte[] buf = new byte[20];
+        java.util.Arrays.fill(buf, (byte) 0x5A);
+        checkEq(10, PlayerOpsCodec.encodeEntityDropTimer(buf, 3, 10, PlayerOpsCodec.ENTITY_DROP_TIMER_EGG, 0L), "egg 0 len");
+        checkEq(0x5A, buf[2] & 0xFF, "drop timer prefix untouched");
+        checkEq(0x5A, buf[13] & 0xFF, "drop timer suffix untouched");
+        checkEq(1, buf[3] & 0xFF, "drop timer present");
+        checkEq(1, buf[4] & 0xFF, "drop timer kind egg");
+        checkEq(0L, PlayerOpsCodec.le64(buf, 5), "drop timer ticks 0");
+
+        checkEq(10, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, PlayerOpsCodec.ENTITY_DROP_TIMER_SCUTE, -42L), "scute neg len");
+        checkEq(2, buf[1] & 0xFF, "drop timer kind scute");
+        checkEq(-42L, PlayerOpsCodec.le64(buf, 2), "drop timer ticks -42");
+
+        long big = 5_000_000_000L;
+        checkEq(10, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, big), "sniff big len");
+        checkEq(3, buf[1] & 0xFF, "drop timer kind sniff");
+        checkEq(big, PlayerOpsCodec.le64(buf, 2), "drop timer ticks > Integer.MAX_VALUE");
+
+        checkEq(10, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, Long.MAX_VALUE - 1L), "sniff max-1");
+        checkEq(Long.MAX_VALUE - 1L, PlayerOpsCodec.le64(buf, 2), "drop timer ticks max-1");
+        checkEq(10, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, PlayerOpsCodec.ENTITY_DROP_TIMER_SNIFF, Long.MIN_VALUE), "sniff min");
+        checkEq(Long.MIN_VALUE, PlayerOpsCodec.le64(buf, 2), "drop timer ticks min");
+
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(null, 0, 10, 1, 0L), "drop timer null dst");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, -1, 10, 1, 0L), "drop timer neg off");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 9, 1, 0L), "drop timer short cap");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, 11, 10, 1, 0L), "drop timer off + cap > len");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, Integer.MAX_VALUE, 10, 1, 0L), "drop timer overflow");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, 0, 0L), "drop timer kind 0 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, 4, 0L), "drop timer kind 4 rejected");
+        checkEq(-1, PlayerOpsCodec.encodeEntityDropTimer(buf, 0, 10, 257, 0L), "drop timer kind 257 rejected");
+    }
+
     public static void main(String[] args) throws Throwable {
         testFieldAccessorInjection();
         testCodecs();
@@ -513,6 +562,7 @@ public final class PlayerOpsTest {
         testPlayerUseBlockSyncCodec();
         testPlayerRespawnSyncCodec();
         testVillagerSyncCodecs();
+        testEntityDropTimerSyncCodec();
         testMcstParser();
         testFfmSyncUpcall();
         System.out.println("PlayerOpsTest: OK");

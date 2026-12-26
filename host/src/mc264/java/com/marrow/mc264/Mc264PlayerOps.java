@@ -2018,6 +2018,8 @@ public final class Mc264PlayerOps {
                 Mc264EntityInspect.syncVillagerRestock(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_ENTITY_EFFECTS_EX ->
                 Mc264EntityInspect.syncEntityEffectsEx(srv, adapter, in, inLen, out, outCap);
+            case PlayerOpsCodec.SYNC_OP_ENTITY_DROP_TIMER ->
+                Mc264EntityInspect.syncEntityDropTimer(srv, adapter, in, inLen, out, outCap);
             case PlayerOpsCodec.SYNC_OP_XP_ORB_GET,
                  PlayerOpsCodec.SYNC_OP_XP_ORB_SET,
                  PlayerOpsCodec.SYNC_OP_ENTITY_DATA_GET,

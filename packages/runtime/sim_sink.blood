@@ -1318,7 +1318,7 @@ priv fn rt_host_sync_ctx_take(bh: u64) -> HostSyncCtx {
 /// Paired with `rt_host_sync_op_is_mutating` and checked by `SyncOpRegistryTest`.
 @budget(max_heap_allocs: 0)
 priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
-    // 1..49: PlayerOpsCodec (21 read-only)
+    // 1..49: PlayerOpsCodec (22 read-only)
     op == SYNC_OP_ENDER_CHEST_SLOTS
         || op == SYNC_OP_XP_ORB_GET
         || op == SYNC_OP_ENTITY_DATA_GET
@@ -1340,6 +1340,7 @@ priv fn rt_host_sync_op_is_read_only(op: u32) -> bool {
         || op == SYNC_OP_VILLAGER_INFO
         || op == SYNC_OP_VILLAGER_RESTOCK
         || op == SYNC_OP_ENTITY_EFFECTS_EX
+        || op == SYNC_OP_ENTITY_DROP_TIMER
         // 100..199: HostCallCodec (12 read-only)
         || op == HC_BLOCK_PLACEMENT_STATE
         || op == HC_BLOCK_TOOL_CHECK

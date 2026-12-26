@@ -888,6 +888,38 @@ priv fn mock_dispatch(
             }
             mock_finish(lm, 4u64 + n * ENTITY_EFFECT_EX_WIRE_BYTES)
         },
+        0x07B8u32 => {
+            if in_bytes.len() != 8u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+            let lo: u32 = wire.get_u32_le(in_bytes, 0u64)
+            if lo == 0xDEADu32 {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            if lo == 0xBAD1u32 {
+                out[0u64] = 1u8
+                out[1u64] = ENTITY_DROP_TIMER_EGG
+                return mock_finish(lm, 9u64)
+            }
+            if lo == 0xBAD2u32 {
+                out[0u64] = 1u8
+                out[1u64] = 4u8
+                wire.put_i64_le(mut out, 2u64, 100i64)
+                return mock_finish(lm, 10u64)
+            }
+            if lo == 0xBAD3u32 {
+                return abi_vtable.SVC_ERR_DENIED
+            }
+            if lo == 0x0000_002Bu32 {
+                let _ = encode_entity_drop_timer(mut out, EntityDropTimer {
+                    kind: ENTITY_DROP_TIMER_SNIFF, ticks: 0i64,
+                })
+                return mock_finish(lm, 10u64)
+            }
+            let _ = encode_entity_drop_timer(mut out, EntityDropTimer {
+                kind: ENTITY_DROP_TIMER_SNIFF, ticks: 5_000_000_000i64,
+            })
+            mock_finish(lm, 10u64)
+        },
         0x081Fu32 => { out[0u64] = act_reply_id(.Full); mock_finish(lm, 1u64) },
 
         // 8: WorldWrite
@@ -7018,6 +7050,55 @@ test "issue_1159_bmod_entity_effects_ex_wire_and_gates" {
         }
         provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
             assert WorldRead.entity_effects_ex(mob, mut out) == 0u32
+        }
+        assert mock_call_count(s) == before_no
+    }
+}
+
+test "issue_1160_bmod_entity_drop_timer_wire_and_gates" {
+    let s = mock_invoker_new()
+    defer std.sync.Shared.release_mutex(move s)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_READ)
+    let ctx_no: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_WORLD_WRITE)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64,
+        host_ctx: 0u64,
+        mod_slot: 0u32,
+        granted_caps: abi_vtable.SVC_ALL_MASK,
+    }
+    let mob: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 42u64 }
+    let zero_mob: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 43u64 }
+    let dead: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xDEADu64 }
+    let bad1: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD1u64 }
+    let bad2: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD2u64 }
+    let bad3: ai.EntityId = ai.EntityId { bits: (1u64 << 32u64) | 0xBAD3u64 }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert WorldRead.entity_drop_timer(mob) == .Some(EntityDropTimer {
+                kind: ENTITY_DROP_TIMER_SNIFF, ticks: 5_000_000_000i64,
+            })
+            assert mock_last_op(s) == (abi_vtable.SVC_WORLD_READ, OP_WR_ENTITY_DROP_TIMER)
+            let req: Vec<u8> = mock_last_req(s)
+            assert req.len() == 8u64 && wire.get_u64_le(req.view_of(), 0u64) == mob.bits
+
+            assert WorldRead.entity_drop_timer(zero_mob) == .Some(EntityDropTimer {
+                kind: ENTITY_DROP_TIMER_SNIFF, ticks: 0i64,
+            })
+            assert WorldRead.entity_drop_timer(dead) is .None
+            assert WorldRead.entity_drop_timer(bad1) is .None
+            assert WorldRead.entity_drop_timer(bad2) is .None
+            assert WorldRead.entity_drop_timer(bad3) is .None
+
+            let before: u64 = mock_call_count(s)
+            assert WorldRead.entity_drop_timer(ai.ENTITY_NULL) is .None
+            assert mock_call_count(s) == before
+        }
+        let before_no: u64 = mock_call_count(s)
+        provide { marrow.WorldRead = BmodWorldReadLayer(ctx_no) } {
+            assert WorldRead.entity_drop_timer(mob) is .None
+        }
+        provide { marrow.WorldRead = BmodWorldReadLayer(unbound) } {
+            assert WorldRead.entity_drop_timer(mob) is .None
         }
         assert mock_call_count(s) == before_no
     }
