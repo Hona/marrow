@@ -66,7 +66,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     b.push_str("  mc-driver [--mc <V>] [--scenario <f>] [opts]  launch and drive headless vanilla Minecraft\n")
     b.push_str("  test-tiers [--tier <0|1|2|3|all>] [opts]      run multi-tier verification test suite\n")
     b.push_str("  doctor [--game-dir <dir>] [--json]            check blood, java, artifacts & agent health\n")
-    b.push_str("  pack [mod-dir] [-o <dir>] [--json]            pack mod into source .marrow + assets .zip layers\n")
+    b.push_str("  pack [mod-dir] [-o <dir>] [--no-shrink] [--json]  pack mod into source .marrow + assets .zip layers\n")
     b.push_str("  add <id[@ver]>... [--instance <d>] [--plan]   plan or install mods into the shared store\n")
     b.push_str("  play <pack[@ver]> [--prism] [--plan] [opts]   install a pack, stage .clot files, or wire Prism\n")
     b.push_str("  sync [--instance <d>] [--plan] [--json]       fetch missing layers pinned in marrow.lock.json\n")

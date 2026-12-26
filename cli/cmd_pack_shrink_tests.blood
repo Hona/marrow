@@ -1,0 +1,368 @@
+namespace cli
+
+priv fn pst_push_png_chunk(mut o: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    o.push_u32_be(data.len().to_u32())
+    o.push_bytes(kind)
+    o.push_bytes(data)
+    let c: u32 = std.hash.crc32_from(std.hash.crc32_from(0u32, kind), data)
+    o.push_u32_be(c)
+}
+
+priv fn pst_insert_after_ihdr(png: [u8], kind: [u8], data: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(png.len() + data.len() + 12u64)
+    o.push_bytes(png[0u64..33u64])
+    pst_push_png_chunk(mut o, kind, data)
+    o.push_bytes(png[33u64..png.len()])
+    o.into_vec()
+}
+
+priv fn pst_make_sprite_rgba(w: u32, h: u32, seed_r: u8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    for i in 0..n {
+        if i % 4u64 == 0u64 {
+            // Transparent pixel with non-zero hidden RGB that must survive bit-for-bit.
+            px.push(seed_r); px.push(77u8); px.push(199u8); px.push(0u8)
+        } else if i % 4u64 == 1u64 {
+            px.push(12u8); px.push(34u8); px.push(56u8); px.push(0u8)
+        } else if i % 4u64 == 2u64 {
+            px.push(220u8); px.push(140u8); px.push(30u8); px.push(180u8)
+        } else {
+            px.push(40u8); px.push(160u8); px.push(90u8); px.push(255u8)
+        }
+    }
+    px
+}
+
+priv fn pst_make_16bit_png() -> Vec<u8> {
+    let raw: Vec<u8> = Vec.filled<u8>(4u64 * (1u64 + 4u64 * 8u64), 0u8)
+    raw[2u64] = 0x33u8
+    let z: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), 0u8)
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13u64)
+    hdr.push_u32_be(4u32)
+    hdr.push_u32_be(4u32)
+    hdr.push_bytes([16u8, 6u8, 0u8, 0u8, 0u8])
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    o.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    pst_push_png_chunk(mut o, b"IHDR", hdr.view_of())
+    pst_push_png_chunk(mut o, b"IDAT", z.view_of())
+    pst_push_png_chunk(mut o, b"IEND", [])
+    o.into_vec()
+}
+
+priv fn pst_read_zip_entry(archive_bytes: [u8], name: str) -> Vec<u8> {
+    try {
+        let arch: zip.ZipArchive = zip.open_zip(archive_bytes, 256u32, 16_777_216u64)?
+        let .Some(idx) = zip.find_entry(archive_bytes, arch, name) else {
+            assert false
+            return Vec.new<u8>()
+        }
+        zip.read_entry(archive_bytes, arch.entries[idx], 16_777_216u64, 1000u32)?
+    } catch {
+        _ => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv fn pst_find_assets_zip(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = fs_list_sorted_names(dir)
+    for n in names {
+        if n.ends_with(".zip") {
+            return pjoin_os(dir, n)
+        }
+    }
+    ""
+}
+
+priv fn pst_assert_min(input: str, expected: str) {
+    let .Some(out) = minify_json_lossless(input) else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(out.view_of(), expected)
+    // Already compact -> .None.
+    assert minify_json_lossless(out.view_of()) is .None
+}
+
+test "minify_json_lossless preserves strings, escapes, numbers, key order, and UTF-8" {
+    pst_assert_min(
+        "{\r\n  \"z\" : \"hello   world\\t\\n  \\\"quoted\\\" \\\\\",\n  \"a\": [ -0 , 1.000 , 1e+05 , 99999999999999999999999999 , true , false , null ],\n  \"z\": \"dup \\/ \\u0041 \\u00e9 \\uD83D\\uDE00\"\n}\n",
+        "{\"z\":\"hello   world\\t\\n  \\\"quoted\\\" \\\\\",\"a\":[-0,1.000,1e+05,99999999999999999999999999,true,false,null],\"z\":\"dup \\/ \\u0041 \\u00e9 \\uD83D\\uDE00\"}",
+    )
+    // Escaped backslash right before closing quote followed by outside whitespace.
+    pst_assert_min("{ \"p\" : \"a\\\\\" , \"q\" : \" b \" }", "{\"p\":\"a\\\\\",\"q\":\" b \"}")
+    // Multi-byte UTF-8 (cafe + CJK + 4-byte emoji) preserved verbatim.
+    let utf8_in: std.bytes.Bytes = std.bytes.Bytes.new()
+    utf8_in.push_str("{ \"k\" : \"caf")
+    utf8_in.push_bytes([0xC3u8, 0xA9u8, 0x20u8, 0xE6u8, 0x97u8, 0xA5u8, 0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8])
+    utf8_in.push_str("\" }\n")
+    let utf8_exp: std.bytes.Bytes = std.bytes.Bytes.new()
+    utf8_exp.push_str("{\"k\":\"caf")
+    utf8_exp.push_bytes([0xC3u8, 0xA9u8, 0x20u8, 0xE6u8, 0x97u8, 0xA5u8, 0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8])
+    utf8_exp.push_str("\"}")
+    let .Some(u_out) = minify_json_lossless(utf8_in.view_of()) else { assert false; return }
+    assert std.bytes.eq(u_out.view_of(), utf8_exp.view_of())
+
+    // Top-level primitives and arrays.
+    pst_assert_min("  [ 1 , 2 ]  ", "[1,2]")
+    pst_assert_min("\t\"keep  spaces\"\n", "\"keep  spaces\"")
+    pst_assert_min(" 42\n", "42")
+    pst_assert_min(" true ", "true")
+
+    // Already compact -> .None (not strictly smaller).
+    assert minify_json_lossless("{}") is .None
+    assert minify_json_lossless("{\"a\":\"  keep  \"}") is .None
+    assert minify_json_lossless("\"   \"") is .None
+
+    // Invalid JSON / UTF-8 / BOM / trailing tokens / excessive depth -> .None.
+    assert minify_json_lossless("") is .None
+    assert minify_json_lossless("   \n\t ") is .None
+    assert minify_json_lossless("{ \"a\": 1, }") is .None
+    assert minify_json_lossless("[ 1, ]") is .None
+    assert minify_json_lossless("{ // comment\n \"a\": 1 }") is .None
+    assert minify_json_lossless("{ 'a': 1 }") is .None
+    assert minify_json_lossless("{ a: 1 }") is .None
+    assert minify_json_lossless("{} {}") is .None
+    assert minify_json_lossless("1 2") is .None
+    assert minify_json_lossless("{ \"a\": \"unterminated }") is .None
+    assert minify_json_lossless("{ \"a\": \"\\x20\" }") is .None
+    assert minify_json_lossless("{ \"a\": \"raw\nnewline\" }") is .None
+    assert minify_json_lossless("{ \"a\": 01 }") is .None
+    assert minify_json_lossless("{ \"a\": +1 }") is .None
+    assert minify_json_lossless("{ \"a\": NaN }") is .None
+
+    let bom: [u8; 7] = [0xEFu8, 0xBBu8, 0xBFu8, '{', ' ', '}', '\n']
+    assert minify_json_lossless(bom) is .None
+    let bad_utf8: [u8; 10] = ['{', ' ', '"', 'a', '"', ':', '"', 0xFFu8, '"', '}']
+    assert minify_json_lossless(bad_utf8) is .None
+
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _d in 0..140u64 { deep.push_str("[ ") }
+    deep.push_byte('0')
+    for _d in 0..140u64 { deep.push_str(" ]") }
+    assert minify_json_lossless(deep.view_of()) is .None
+}
+
+test "marrow pack shrinks assets losslessly, respects --no-shrink, caches by BLAKE3, and keeps sources intact" {
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move out_cap) }
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer { std.sync.Shared.release_mutex(move err_cap) }
+
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        InstallCaptureStdio(out_cap, err_cap),
+    } {
+        let root: str = match cs_create_exclusive_subdir(std.sys.temp_dir(), "marrow-pack-shrink") {
+            .Ok(d) => move d,
+            .Err(_) => "",
+        }
+        assert root.len() > 0u64
+        defer { fs_remove_tree_quiet(root) }
+
+        let src: str = pjoin_os(root, "mod")
+        let home: str = pjoin_os(root, "home")
+        assert fs_write_text(pjoin_os(src, "marrow.blood"), "Mod {\n    id: \"shrinkdemo\"\n    version: \"0.1.0\"\n    mc: [\"26.4.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n")
+        assert fs_write_text(pjoin_os(src, "package.blood"), "Package {\n    name: \"shrinkdemo\"\n    caps: []\n}\n")
+        assert fs_write_text(pjoin_os(src, "lib.blood"), "namespace shrinkdemo\n\npub fn ok() -> bool {   true   }\n")
+        assert fs_write_text(pjoin_os(src, "README.md"), "# Demo   \n\n{  \"keep\":  true  }\n")
+
+        let sprite_rgba: Vec<u8> = pst_make_sprite_rgba(16u32, 16u32, 201u8)
+        let sprite_raw: Vec<u8> = pst_insert_after_ihdr(
+            image.encode_png_rgba8(16u32, 16u32, sprite_rgba.view_of(), false).view_of(),
+            b"tEXt",
+            b"Comment\x00written by a paint program with extra padding bytes",
+        )
+        let apng_raw: Vec<u8> = pst_insert_after_ihdr(sprite_raw.view_of(), b"acTL", [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8])
+        let p16_raw: Vec<u8> = pst_make_16bit_png()
+        let corrupt_png: str = "not-a-real-png"
+        let model_json: str = "{\n  \"parent\": \"minecraft:item/generated\",\n  \"textures\": {\n    \"layer0\": \"shrinkdemo:item/gem  one\"\n  }\n}\n"
+        let model_min: str = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"shrinkdemo:item/gem  one\"}}"
+        let recipe_json: str = "{\n  \"type\": \"minecraft:crafting_shapeless\",\n  \"count\": 1.00\n}\n"
+        let recipe_min: str = "{\"type\":\"minecraft:crafting_shapeless\",\"count\":1.00}"
+        let mcmeta_raw: str = "{\n  \"animation\": {\n    \"frametime\": 4\n  }\n}\n"
+        let mcmeta_min: str = "{\"animation\":{\"frametime\":4}}"
+        let bad_json: str = "{\n  \"broken\": 1,\n}\n"
+        let rp_meta: str = "{\n  \"pack\": {\n    \"min_format\": 104,\n    \"max_format\": 104,\n    \"description\": \"Alt  Pack\"\n  }\n}\n"
+        let rp_meta_min: str = "{\"pack\":{\"min_format\":104,\"max_format\":104,\"description\":\"Alt  Pack\"}}"
+        let note_txt: str = "  keep   all   spaces  \n"
+
+        let sprite_path: str = pjoin_os(src, "assets/shrinkdemo/textures/item/gem.png")
+        let model_path: str = pjoin_os(src, "assets/shrinkdemo/models/item/gem.json")
+        assert fs_write_bytes(sprite_path, sprite_raw.view_of())
+        assert fs_write_bytes(pjoin_os(src, "assets/shrinkdemo/textures/item/anim.png"), apng_raw.view_of())
+        assert fs_write_bytes(pjoin_os(src, "assets/shrinkdemo/textures/item/deep16.png"), p16_raw.view_of())
+        assert fs_write_text(pjoin_os(src, "assets/shrinkdemo/textures/item/bad.png"), corrupt_png)
+        assert fs_write_text(model_path, model_json)
+        assert fs_write_text(pjoin_os(src, "assets/shrinkdemo/textures/item/gem.png.mcmeta"), mcmeta_raw)
+        assert fs_write_text(pjoin_os(src, "assets/shrinkdemo/data/invalid.json"), bad_json)
+        assert fs_write_text(pjoin_os(src, "assets/shrinkdemo/data/note.txt"), note_txt)
+        assert fs_write_text(pjoin_os(src, "data/shrinkdemo/recipe/gem.json"), recipe_json)
+        assert fs_write_text(pjoin_os(src, "resourcepacks/alt/pack.mcmeta"), rp_meta)
+
+        // 1. Cold-cache pack with shrinking enabled.
+        let out1: str = pjoin_os(root, "out1")
+        let st1: PackShrinkStats = PackShrinkStats.empty()
+        let .Ok(l1) = pack_mod_layers_inner(src, out1, PackOptions { shrink: true, cache_home: home.clone() }, mut st1) else {
+            assert false
+            return
+        }
+        assert l1.len() == 2u64
+        // 3 PNG-signature files (gem, anim, deep16) missed and wrote cache entries (1 shrunk + 2 keep).
+        assert st1.cache_hits == 0u64
+        assert st1.cache_misses == 3u64
+        assert st1.cache_writes == 3u64
+        assert st1.cache_skipped == 0u64
+        assert st1.files_shrunk == 5u64
+        assert st1.bytes_after < st1.bytes_before
+
+        let az1: Vec<u8> = fs_read_bytes(l1[1u64].path) ?? Vec.new<u8>()
+        let packed_sprite: Vec<u8> = pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/textures/item/gem.png")
+        assert packed_sprite.len() < sprite_raw.len()
+        let dec_sprite: image.RgbaImage = image.decode_png_rgba8(packed_sprite.view_of())?
+        assert std.bytes.eq(dec_sprite.pixels.view_of(), sprite_rgba.view_of())
+
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/textures/item/anim.png").view_of(), apng_raw.view_of())
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/textures/item/deep16.png").view_of(), p16_raw.view_of())
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/textures/item/bad.png").view_of(), corrupt_png)
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/models/item/gem.json").view_of(), model_min)
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/textures/item/gem.png.mcmeta").view_of(), mcmeta_min)
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/data/invalid.json").view_of(), bad_json)
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "assets/shrinkdemo/data/note.txt").view_of(), note_txt)
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "data/shrinkdemo/recipe/gem.json").view_of(), recipe_min)
+        assert std.bytes.eq(pst_read_zip_entry(az1.view_of(), "resourcepacks/alt/pack.mcmeta").view_of(), rp_meta_min)
+
+        // Source files on disk are completely untouched.
+        assert std.bytes.eq((fs_read_bytes(sprite_path) ?? Vec.new<u8>()).view_of(), sprite_raw.view_of())
+        assert (fs_read_text(model_path) ?? "") == model_json
+
+        // 2. Warm-cache pack hits all 3 PNG cache entries and produces identical archive bytes.
+        let out2: str = pjoin_os(root, "out2")
+        let st2: PackShrinkStats = PackShrinkStats.empty()
+        let .Ok(l2) = pack_mod_layers_inner(src, out2, PackOptions { shrink: true, cache_home: home.clone() }, mut st2) else {
+            assert false
+            return
+        }
+        assert st2.cache_hits == 3u64 && st2.cache_misses == 0u64 && st2.cache_writes == 0u64
+        assert l2[1u64].blake3 == l1[1u64].blake3
+        assert l2[1u64].file == l1[1u64].file
+        assert std.bytes.eq((fs_read_bytes(l2[1u64].path) ?? Vec.new<u8>()).view_of(), az1.view_of())
+
+        // 3. No-cache pack produces the exact same deterministic bytes.
+        let out_nc: str = pjoin_os(root, "out-nc")
+        let .Ok(l_nc) = pack_mod_layers(src, out_nc) else { assert false; return }
+        assert l_nc[1u64].blake3 == l1[1u64].blake3
+
+        // 4. Corrupt cache entry and pixel-tampered cache entry (with valid BLAKE3) are rejected & healed.
+        let sprite_hex: str = fmt_hex_bytes(std.hash.blake3(sprite_raw.view_of()))
+        let .Ok(cache_file) = pack_shrink_cache_entry_path(home, sprite_hex) else { assert false; return }
+        assert fs_write_text(cache_file, "corrupt")
+        let out3: str = pjoin_os(root, "out3")
+        let st3: PackShrinkStats = PackShrinkStats.empty()
+        let .Ok(l3) = pack_mod_layers_inner(src, out3, PackOptions { shrink: true, cache_home: home.clone() }, mut st3) else {
+            assert false
+            return
+        }
+        assert st3.cache_hits == 2u64 && st3.cache_misses == 1u64 && st3.cache_writes == 1u64
+        assert l3[1u64].blake3 == l1[1u64].blake3
+
+        // Plant a different smaller valid PNG with a recomputed valid MPSHRK01 header + BLAKE3.
+        let fake_rgba: Vec<u8> = pst_make_sprite_rgba(16u32, 16u32, 99u8)
+        let fake_src: Vec<u8> = image.encode_png_rgba8(16u32, 16u32, fake_rgba.view_of(), false)
+        let .Some(fake_small) = image.optimize_png_lossless(fake_src.view_of()) else { assert false; return }
+        assert fake_small.len() < sprite_raw.len()
+        let fake_rec: Vec<u8> = pack_shrink_encode_record(std.hash.blake3(sprite_raw.view_of()), .Some(fake_small.view_of()))
+        assert fs_write_bytes(cache_file, fake_rec.view_of())
+        let out4: str = pjoin_os(root, "out4")
+        let st4: PackShrinkStats = PackShrinkStats.empty()
+        let .Ok(l4) = pack_mod_layers_inner(src, out4, PackOptions { shrink: true, cache_home: home.clone() }, mut st4) else {
+            assert false
+            return
+        }
+        assert st4.cache_hits == 2u64 && st4.cache_misses == 1u64 && st4.cache_writes == 1u64
+        assert l4[1u64].blake3 == l1[1u64].blake3
+
+        // 5. CLI --no-shrink keeps exact original asset bytes, leaves code layer identical, and skips cache.
+        let noshrink_home: str = pjoin_os(root, "ns-home")
+        let out_ns: str = pjoin_os(root, "out-ns")
+        provide { RegSigTestEnv("", noshrink_home.clone()) } {
+            assert cmd_pack(["pack", "--help"]) == 0u8
+            let help_txt: str = install_capture_take(out_cap)
+            assert help_txt.contains("--no-shrink")
+
+            assert cmd_pack(["pack", src.clone(), "-o", out_ns.clone(), "--no-shrink", "--json"]) == 0u8
+            let ns_json: str = install_capture_take(out_cap)
+            assert is_valid_json_text(ns_json.trim()) && ns_json.contains("\"ok\":true")
+        }
+        assert !fs_exists(noshrink_home)
+        let code_shrunk: Vec<u8> = fs_read_bytes(l1[0u64].path) ?? Vec.new<u8>()
+        let code_ns: Vec<u8> = fs_read_bytes(pjoin_os(out_ns, "shrinkdemo-0.1.0.marrow")) ?? Vec.new<u8>()
+        assert std.bytes.eq(code_shrunk.view_of(), code_ns.view_of())
+        let az_ns_path: str = pst_find_assets_zip(out_ns)
+        let az_ns: Vec<u8> = fs_read_bytes(az_ns_path) ?? Vec.new<u8>()
+        assert std.bytes.eq(pst_read_zip_entry(az_ns.view_of(), "assets/shrinkdemo/textures/item/gem.png").view_of(), sprite_raw.view_of())
+        assert std.bytes.eq(pst_read_zip_entry(az_ns.view_of(), "assets/shrinkdemo/models/item/gem.json").view_of(), model_json)
+        assert std.bytes.eq(pst_read_zip_entry(az_ns.view_of(), "assets/shrinkdemo/textures/item/gem.png.mcmeta").view_of(), mcmeta_raw)
+
+        // 6. CLI default (shrink on) uses MARROW_HOME, and gracefully skips unwritable/unset MARROW_HOME.
+        let cli_home: str = pjoin_os(root, "cli-home")
+        let out_cli: str = pjoin_os(root, "out-cli")
+        provide { RegSigTestEnv("", cli_home.clone()) } {
+            assert cmd_pack(["pack", src.clone(), "-o", out_cli.clone(), "--json"]) == 0u8
+            let _ = install_capture_take(out_cap)
+        }
+        let .Ok(cli_cf) = pack_shrink_cache_entry_path(cli_home, sprite_hex) else { assert false; return }
+        assert fs_exists(cli_cf)
+        let az_cli: Vec<u8> = fs_read_bytes(pst_find_assets_zip(out_cli)) ?? Vec.new<u8>()
+        assert std.bytes.eq(az_cli.view_of(), az1.view_of())
+
+        // Unwritable MARROW_HOME (regular file blocking directory creation).
+        let file_home: str = pjoin_os(root, "not-a-dir")
+        assert fs_write_text(file_home, "blocker")
+        let out_uw: str = pjoin_os(root, "out-uw")
+        provide { RegSigTestEnv("", file_home.clone()) } {
+            assert cmd_pack(["pack", src.clone(), "-o", out_uw.clone()]) == 0u8
+            let _ = install_capture_take(out_cap)
+        }
+        assert std.bytes.eq((fs_read_bytes(pst_find_assets_zip(out_uw)) ?? Vec.new<u8>()).view_of(), az1.view_of())
+
+        // Unset MARROW_HOME / HOME / LOCALAPPDATA.
+        let out_noenv: str = pjoin_os(root, "out-noenv")
+        provide { RegSigTestEnv("", "") } {
+            assert cmd_pack(["pack", src.clone(), "-o", out_noenv.clone()]) == 0u8
+            let _ = install_capture_take(out_cap)
+        }
+        assert std.bytes.eq((fs_read_bytes(pst_find_assets_zip(out_noenv)) ?? Vec.new<u8>()).view_of(), az1.view_of())
+        assert install_capture_take(err_cap).len() == 0u64
+
+        // 7. Shard eviction respects bounds and leaves unmanaged files untouched.
+        assert pack_shrink_cache_entry_path(home, "../evil") is .Err
+        assert pack_shrink_cache_entry_path(home, "ABCD") is .Err
+        let shard: str = pjoin_os(root, "evict-shard")
+        assert fs_mkdir_all(shard)
+        let h_a: str = "0000000000000000000000000000000000000000000000000000000000000001"
+        let h_b: str = "0000000000000000000000000000000000000000000000000000000000000002"
+        let h_c: str = "0000000000000000000000000000000000000000000000000000000000000003"
+        let h_new: str = "0000000000000000000000000000000000000000000000000000000000000004"
+        assert fs_write_bytes(pjoin_os(shard, h_a), Vec.filled<u8>(100u64, 1u8).view_of())
+        assert fs_write_bytes(pjoin_os(shard, h_b), Vec.filled<u8>(100u64, 2u8).view_of())
+        assert fs_write_bytes(pjoin_os(shard, h_c), Vec.filled<u8>(100u64, 3u8).view_of())
+        assert fs_write_text(pjoin_os(shard, "keep.txt"), "unmanaged")
+        // Incoming 100 B with max_files=2, max_bytes=250 must evict 2 of the 3 managed entries.
+        assert pack_shrink_evict_shard_with_limits(shard, h_new, 100u64, 2u64, 250u64)
+        let kept: u64 = (if fs_exists(pjoin_os(shard, h_a)) { 1u64 } else { 0u64 })
+            + (if fs_exists(pjoin_os(shard, h_b)) { 1u64 } else { 0u64 })
+            + (if fs_exists(pjoin_os(shard, h_c)) { 1u64 } else { 0u64 })
+        assert kept == 1u64
+        assert fs_exists(pjoin_os(shard, "keep.txt"))
+        // Oversized single entry returns false without deleting remaining entries.
+        assert !pack_shrink_evict_shard_with_limits(shard, h_new, 300u64, 2u64, 250u64)
+        assert fs_exists(pjoin_os(shard, "keep.txt"))
+    }
+}

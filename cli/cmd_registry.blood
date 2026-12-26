@@ -3109,7 +3109,11 @@ priv fn check_collect_pack_asset_warnings(
     append_pack_asset_warnings(mod_id, scan, max_bytes, max_entries, mut warnings)
 }
 
-priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+priv fn write_zip_layer_with_shrink(
+    mod_dir: str,
+    rels: [str],
+    mut shrink_ctx: PackShrinkCtx,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
     let w: zip.ZipWriter = zip.ZipWriter.new()
     let i: u64 = 0u64
     while i < rels.len() {
@@ -3132,8 +3136,12 @@ priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs
         let .Some(data) = fs_read_bytes(full) else {
             return .Err("could not read '${full}'")
         }
+        let payload: Vec<u8> = match pack_shrink_asset_bytes(mut shrink_ctx, rel, data.view_of()) {
+            .Some(smaller) => move smaller,
+            .None => move data,
+        }
         try {
-            w.add_file(rel, data.view_of(), true)?
+            w.add_file(rel, payload.view_of(), true)?
         } catch {
             _ => return .Err("failed to add '${rel}' to archive"),
         }
@@ -3142,12 +3150,41 @@ priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs
     .Ok(w.finish())
 }
 
+priv fn write_zip_layer(mod_dir: str, rels: [str]) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let no_shrink: PackShrinkCtx = pack_shrink_ctx_new(PackOptions { shrink: false, cache_home: "" })
+    write_zip_layer_with_shrink(mod_dir, rels, mut no_shrink)
+}
+
 /// Packs a mod directory into deterministic `code` (`.marrow`) and optional
-/// content-hashed `assets` (`.zip`) layers.
+/// content-hashed `assets` (`.zip`) layers with default lossless asset shrinking.
 ///
 /// Builds and validates both layers in memory before creating `out_dir` or writing
 /// any output file, so a failed pack never leaves a partial `.marrow` behind.
 pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
+    pack_mod_layers_with_opts(mod_dir, out_dir, PackOptions.default())
+}
+
+/// Packs a mod directory into deterministic `code` (`.marrow`) and optional
+/// content-hashed `assets` (`.zip`) layers using explicit `PackOptions`.
+///
+/// Source files on disk and the `code` layer are never modified. When `opts.shrink`
+/// is `true`, `.json`/`.mcmeta` and `.png` entries inside the `assets` layer are
+/// losslessly shrunk in memory when strictly smaller.
+pub fn pack_mod_layers_with_opts(
+    mod_dir: str,
+    out_dir: str,
+    opts: PackOptions,
+) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
+    let stats: PackShrinkStats = PackShrinkStats.empty()
+    pack_mod_layers_inner(mod_dir, out_dir, opts, mut stats)
+}
+
+priv fn pack_mod_layers_inner(
+    mod_dir: str,
+    out_dir: str,
+    opts: PackOptions,
+    mut shrink_stats: PackShrinkStats,
+) -> Result<Vec<PackedLayer>, str> needs { std.sys.Fs } {
     let man_path: str = pjoin(mod_dir, "marrow.blood")
     let .Some(man_src) = fs_read_text(man_path) else {
         return .Err("missing '${man_path}'")
@@ -3242,10 +3279,12 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
     }
 
     let asset_bytes_opt: Option<Vec<u8>> = if !asset_files.is_empty() {
-        let asset_bytes: Vec<u8> = match write_zip_layer(mod_dir, asset_files.view_of()) {
+        let shrink_ctx: PackShrinkCtx = pack_shrink_ctx_new(opts)
+        let asset_bytes: Vec<u8> = match write_zip_layer_with_shrink(mod_dir, asset_files.view_of(), mut shrink_ctx) {
             .Ok { value } => move value,
             .Err { error } => return .Err(error),
         }
+        shrink_stats = shrink_ctx.stats
         if manifest.validate_assets_archive_detailed(asset_bytes.view_of()) is .Err { error } {
             return .Err("packed assets layer failed validation: ${manifest.format_archive_error(error)}")
         }
@@ -3314,20 +3353,23 @@ pub fn pack_mod_layers(mod_dir: str, out_dir: str) -> Result<Vec<PackedLayer>, s
     .Ok(move out)
 }
 
-priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let want_json_err: bool = args.contains("--json")
     let mod_dir: str = "."
     let out_dir: str = "dist"
     let as_json: bool = false
+    let shrink: bool = true
     let saw_dir: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "--help" || a == "-h" {
-            out_line("usage: marrow pack [mod-dir] [-o <out-dir>] [--json]")
+            out_line("usage: marrow pack [mod-dir] [-o <out-dir>] [--no-shrink] [--json]")
             return 0u8
         } else if a == "--json" {
             as_json = true
+        } else if a == "--no-shrink" {
+            shrink = false
         } else if (a == "-o" || a == "--out") && i + 1u64 < args.len() {
             i += 1u64
             out_dir = args[i].clone()
@@ -3340,7 +3382,19 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         }
         i += 1u64
     }
-    match pack_mod_layers(mod_dir, out_dir) {
+    let cache_home: str = if shrink {
+        match resolve_marrow_home() {
+            .Ok { value } => move value,
+            .Err { .. } => "",
+        }
+    } else {
+        ""
+    }
+    let opts: PackOptions = PackOptions {
+        shrink: shrink
+        cache_home: move cache_home
+    }
+    match pack_mod_layers_with_opts(mod_dir, out_dir, opts) {
         .Err { error } => {
             cli_err_out(as_json, error)
             1u8
