@@ -3654,7 +3654,8 @@ pub shareable service WorldRead {
     /// Returns the active `EntityInteractEvent` during `HOOK_ENTITY_INTERACT`, or `.None` otherwise.
     fn entity_interact_event() -> Option<EntityInteractEvent>
     /// Reads extended server-side `EntityDetails` (health, max health, absorption, armor, age,
-    /// owner UUID, horse speed/jump, wolf/cat collar color, item frame rotation). Server-only on live hosts.
+    /// owner UUID, horse speed/jump, wolf/cat collar color, item frame rotation, and `ED_FLAG_*`
+    /// bits including `ED_FLAG_LEASHED` and `ED_FLAG_SITTING`). Server-only on live hosts.
     fn entity_details(entity: ai.EntityId) -> Option<EntityDetails>
     /// Returns `entity`'s exact current eye height in blocks (`Entity.getEyeHeight`), reflecting
     /// baby dimensions, pose, and `Attributes.SCALE`, on both server and client hooks.

@@ -110,6 +110,10 @@ pub const ED_FLAG_NO_AI: u32 = 1u32 << 20u32
 pub const ED_FLAG_NO_GRAVITY: u32 = 1u32 << 21u32
 /// `EntityDetails.flags` bit 22: `Entity.isSilent() == true`.
 pub const ED_FLAG_SILENT: u32 = 1u32 << 22u32
+/// `EntityDetails.flags` bit 23: `entity instanceof Leashable && isLeashed()` (has a resolved leash holder).
+pub const ED_FLAG_LEASHED: u32 = 1u32 << 23u32
+/// `EntityDetails.flags` bit 24: `entity instanceof TamableAnimal && isOrderedToSit()` (server-authoritative `Sitting` state; not synced to clients, unlike `isInSittingPose()`).
+pub const ED_FLAG_SITTING: u32 = 1u32 << 24u32
 /// Sentinel value (`0xFF`) for absent `EntityDetails.collar_color` or `item_rotation`.
 pub const ED_NONE_U8: u8 = 0xFFu8
 /// Fixed little-endian wire size of one `EntityDetails` (`72` bytes).

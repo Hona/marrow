@@ -6,6 +6,7 @@ import com.marrow.hostcore.PlayerOpsCodec;
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.NativeBackend;
 import com.marrow.hostcore.OffHeapRegion;
+import com.marrow.hostcore.ServerEventCodec;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -52,6 +53,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.client.player.RemotePlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.animal.parrot.Parrot;
 import net.minecraft.world.entity.animal.sheep.Sheep;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
@@ -59,6 +61,8 @@ import net.minecraft.world.entity.ai.attributes.AttributeMap;
 import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.decoration.ArmorStand;
 import net.minecraft.world.entity.decoration.ItemFrame;
+import net.minecraft.world.entity.decoration.LeashFenceKnotEntity;
+import net.minecraft.world.entity.vehicle.boat.Boat;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.cubemob.Slime;
 import net.minecraft.world.entity.monster.zombie.Zombie;
@@ -162,6 +166,11 @@ public final class Mc264EntityInteractHookTest {
             @Override
             public Scoreboard getScoreboard() {
                 return scoreboard;
+            }
+
+            @Override
+            public boolean isRaining() {
+                return false;
             }
         }
 
@@ -666,6 +675,104 @@ public final class Mc264EntityInteractHookTest {
                 checkEq(0, sFlags & clientOnlyMask, "extraEntityFlags never sets client-only bits on armor stand");
                 checkEq(0, iFlags & clientOnlyMask, "extraEntityFlags never sets client-only bits on item");
                 testIssue1051VisibilityAndBelowName(player, synth);
+
+                // #1063: ED_FLAG_LEASHED (bit 23) and ED_FLAG_SITTING (bit 24) in EntityDetails.
+                byte[] edV1 = new byte[1 + ServerEventCodec.ENTITY_DETAILS_BYTES];
+                byte[] edV2 = new byte[1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES];
+                int lsMask = ServerEventCodec.ED_FLAG_LEASHED | ServerEventCodec.ED_FLAG_SITTING;
+                LeashFenceKnotEntity knot = new LeashFenceKnotEntity(serverMob.level(), new BlockPos(0, 64, 0));
+                knot.setId(48);
+
+                Sheep leashSheep = new Sheep(EntityTypes.SHEEP, serverMob.level());
+                leashSheep.setId(49);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(leashSheep, edV2, edV2.length), "free sheep v2 len");
+                checkEq(1, edV2[0] & 0xFF, "free sheep present");
+                int sheepFreeFlags = PlayerOpsCodec.le32(edV2, 1);
+                checkEq(0, sheepFreeFlags & lsMask, "free sheep neither leashed nor sitting");
+                checkEq(0, sheepFreeFlags & ServerEventCodec.ED_FLAG_TAMABLE, "sheep is not tamable");
+
+                // Unresolved delayed leash holder has leashHolder == null, so Leashable.isLeashed() is false.
+                leashSheep.setDelayedLeashHolderId(knot.getId());
+                check(!leashSheep.isLeashed(), "delayed leash not yet resolved");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(leashSheep, edV2, edV2.length), "delayed sheep v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "delayed sheep clears ED_FLAG_LEASHED");
+
+                leashSheep.setLeashedTo(knot, false);
+                check(leashSheep.isLeashed(), "sheep leashed to fence knot");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(leashSheep, edV1, edV1.length), "leashed sheep v1 len");
+                checkEq(ServerEventCodec.ED_FLAG_LEASHED, PlayerOpsCodec.le32(edV1, 1) & lsMask,
+                    "leashed sheep v1 sets ED_FLAG_LEASHED only");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(leashSheep, edV2, edV2.length), "leashed sheep v2 len");
+                checkEq(sheepFreeFlags | ServerEventCodec.ED_FLAG_LEASHED, PlayerOpsCodec.le32(edV2, 1),
+                    "leashed sheep v2 sets only ED_FLAG_LEASHED over free sheep");
+
+                leashSheep.setLeashData(null);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(leashSheep, edV2, edV2.length), "unleashed sheep v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "unleashed sheep clears ED_FLAG_LEASHED");
+
+                // Non-mob Leashable (Boat) also reports ED_FLAG_LEASHED.
+                Boat boat = new Boat(EntityTypes.OAK_BOAT, serverMob.level(), () -> Items.OAK_BOAT);
+                boat.setId(50);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(boat, edV2, edV2.length), "free boat v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "free boat clears ED_FLAG_LEASHED");
+                boat.setLeashedTo(knot, false);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(boat, edV2, edV2.length), "leashed boat v2 len");
+                int boatFlags = PlayerOpsCodec.le32(edV2, 1);
+                checkEq(ServerEventCodec.ED_FLAG_LEASHED, boatFlags & lsMask, "leashed boat sets ED_FLAG_LEASHED");
+                checkEq(0, boatFlags & ServerEventCodec.ED_FLAG_MOB, "leashed boat is not a mob");
+
+                // TamableAnimal (Parrot): ED_FLAG_SITTING tracks server-authoritative isOrderedToSit().
+                Parrot pet = new Parrot(EntityTypes.PARROT, serverMob.level());
+                pet.setId(51);
+                pet.setTame(true, false);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(pet, edV2, edV2.length), "standing pet v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "standing pet clears sitting/leashed");
+
+                pet.setInSittingPose(true);
+                check(!pet.isOrderedToSit() && pet.isInSittingPose(), "pet pose-only without order");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(pet, edV2, edV2.length), "pose-only pet v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & ServerEventCodec.ED_FLAG_SITTING,
+                    "pose-only pet does not set ED_FLAG_SITTING");
+
+                pet.setInSittingPose(false);
+                pet.setOrderedToSit(true);
+                check(pet.isOrderedToSit() && !pet.isInSittingPose(), "pet ordered to sit");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(pet, edV2, edV2.length), "sitting pet v2 len");
+                int petSitFlags = PlayerOpsCodec.le32(edV2, 1);
+                checkEq(ServerEventCodec.ED_FLAG_SITTING, petSitFlags & lsMask, "sitting pet sets ED_FLAG_SITTING");
+                check((petSitFlags & ServerEventCodec.ED_FLAG_TAMABLE) != 0
+                    && (petSitFlags & ServerEventCodec.ED_FLAG_TAMED) != 0, "sitting pet keeps tamable/tamed");
+
+                pet.setLeashedTo(knot, false);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(pet, edV1, edV1.length), "leashed sitting pet v1 len");
+                checkEq(lsMask, PlayerOpsCodec.le32(edV1, 1) & lsMask, "leashed sitting pet sets both bits");
+
+                pet.setOrderedToSit(false);
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(pet, edV2, edV2.length), "leashed standing pet v2 len");
+                checkEq(ServerEventCodec.ED_FLAG_LEASHED, PlayerOpsCodec.le32(edV2, 1) & lsMask,
+                    "standing leashed pet clears ED_FLAG_SITTING");
+
+                // Non-Leashable, non-TamableAnimal entities leave both bits clear; short buffer rejected.
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(stand, edV2, edV2.length), "stand v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "armor stand clears both bits");
+                checkEq(1 + ServerEventCodec.ENTITY_DETAILS_V2_BYTES,
+                    Mc264EntityInspect.encodeEntityDetails(itemEnt, edV2, edV2.length), "item v2 len");
+                checkEq(0, PlayerOpsCodec.le32(edV2, 1) & lsMask, "item entity clears both bits");
+                checkEq(-1, Mc264EntityInspect.encodeEntityDetails(leashSheep, edV1, ServerEventCodec.ENTITY_DETAILS_BYTES),
+                    "short outCap rejected");
             } finally {
                 rt.shutdown();
             }
