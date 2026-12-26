@@ -4940,6 +4940,27 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             st.dropped_instances.lookup(slot) ?? 0u32
         })
     }
+    fn player_arm_draw(main_hand: bool, pos: [f32; 3], quat: [f32; 4], scale: [f32; 3]) -> bool {
+        if !player_arm_args_valid(pos, quat, scale) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if (st.host_caps_mask & abi_vtable.SVC_BIT_GPU) == 0u64 { return false }
+            if !player_arm_camera_allowed(st.camera_state, st.detached_camera.flags) {
+                return false
+            }
+            if st.player_arm_draws.len() >= PLAYER_ARM_MAX_PER_FRAME.to_u64() {
+                return false
+            }
+            st.player_arm_draws.push(SimPlayerArmDraw {
+                main_hand: main_hand,
+                pos: pos,
+                quat: quat,
+                scale: scale,
+            })
+            true
+        })
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !smooth_camera_mode_valid(mode) {
             return false

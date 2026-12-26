@@ -6,8 +6,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
- * Pure-{@code java.base} little-endian codec for {@code CMD_MRHI_RESOURCE} sub-ops {@code 26..28}:
- * {@code Gpu.world_item_draw}, {@code Gpu.world_text_draw}, and {@code Ui.entity}.
+ * Pure-{@code java.base} little-endian codec for {@code CMD_MRHI_RESOURCE} sub-ops {@code 26..28}
+ * and {@code 38}: {@code Gpu.world_item_draw}, {@code Gpu.world_text_draw}, {@code Ui.entity}, and
+ * {@code Gpu.player_arm_draw}.
  *
  * <p>Matches {@code packages/sdk/world_render.blood} and
  * {@code packages/runtime/world_render_bridge.blood} byte-for-byte without changing
@@ -20,12 +21,19 @@ public final class WorldRenderCodec {
     public static final int MRHI_RES_WORLD_TEXT = 27;
     /** {@code CMD_MRHI_RESOURCE} sub-op: single {@code Ui.entity} 3D preview ({@code 72} B). */
     public static final int MRHI_RES_UI_ENTITY = 28;
+    /** {@code CMD_MRHI_RESOURCE} sub-op: single {@code Gpu.player_arm_draw} command ({@code 48} B). */
+    public static final int MRHI_RES_PLAYER_ARM = 38;
 
     public static final int HEADER_BYTES = 16;
     public static final int WORLD_ITEM_BYTES = 72;
     public static final int WORLD_TEXT_BYTES = 64;
     public static final int WORLD_TEXT_OUTLINE_BYTES = 4;
     public static final int UI_ENTITY_BYTES = 72;
+    public static final int PLAYER_ARM_BYTES = 48;
+
+    /** {@link #MRHI_RES_PLAYER_ARM} flags bit 0: draw the player's main-hand arm ({@code 0} = off-hand). */
+    public static final int PLAYER_ARM_FLAG_MAIN_HAND = 1;
+    public static final int PLAYER_ARM_FLAG_VALID_MASK = PLAYER_ARM_FLAG_MAIN_HAND;
 
     /** {@link #MRHI_RES_WORLD_TEXT} header flag ({@code hdr[12..16]} bit 0): trailing {@code count * 4} B of {@code 0xRRGGBBAA} outline colors. */
     public static final int TEXT_HDR_FLAG_OUTLINES = 1;
@@ -37,6 +45,7 @@ public final class WorldRenderCodec {
     public static final int MAX_WORLD_TEXT_LEN = 512;
     public static final int MAX_WORLD_TEXT_POOL_BYTES = 262_144;
     public static final int MAX_UI_ENTITIES_PER_FRAME = 16;
+    public static final int MAX_PLAYER_ARMS_PER_FRAME = 16;
     public static final float MAX_SCALE = 64.0f;
     public static final float MAX_UI_ENTITY_SCALE = 1024.0f;
 
@@ -103,6 +112,14 @@ public final class WorldRenderCodec {
         float rx, float ry, float rw, float rh,
         float cx, float cy, float cw, float ch,
         float scale, float yawDeg, float pitchDeg
+    ) {}
+
+    /** Decoded {@code Gpu.player_arm_draw} command in {@link #SPACE_CAMERA}. */
+    public record PlayerArm(
+        boolean mainHand,
+        float x, float y, float z,
+        float qx, float qy, float qz, float qw,
+        float sx, float sy, float sz
     ) {}
 
     /** Converts canonical {@code 0xRRGGBBAA} into Minecraft {@code 0xAARRGGBB}. */
@@ -295,5 +312,31 @@ public final class WorldRenderCodec {
             return null;
         }
         return new UiEntity(entityBits, typeHash, rx, ry, rw, rh, cx, cy, cw, ch, scale, yaw, pitch);
+    }
+
+    /** Decodes a single 48-byte {@link #MRHI_RES_PLAYER_ARM} packet, or returns {@code null} if invalid. */
+    public static PlayerArm decodePlayerArm(ByteBuffer src) {
+        if (src == null) return null;
+        ByteBuffer bb = src.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+        int base = bb.position();
+        if (bb.remaining() != PLAYER_ARM_BYTES || bb.getInt(base) != MRHI_RES_PLAYER_ARM) return null;
+        int flags = bb.getInt(base + 4);
+        if ((flags & ~PLAYER_ARM_FLAG_VALID_MASK) != 0) return null;
+        float x = bb.getFloat(base + 8);
+        float y = bb.getFloat(base + 12);
+        float z = bb.getFloat(base + 16);
+        float qx = bb.getFloat(base + 20);
+        float qy = bb.getFloat(base + 24);
+        float qz = bb.getFloat(base + 28);
+        float qw = bb.getFloat(base + 32);
+        float sx = bb.getFloat(base + 36);
+        float sy = bb.getFloat(base + 40);
+        float sz = bb.getFloat(base + 44);
+        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z)
+            || !quatValid(qx, qy, qz, qw)
+            || !scaleValid(sx) || !scaleValid(sy) || !scaleValid(sz)) {
+            return null;
+        }
+        return new PlayerArm((flags & PLAYER_ARM_FLAG_MAIN_HAND) != 0, x, y, z, qx, qy, qz, qw, sx, sy, sz);
     }
 }

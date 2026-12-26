@@ -2,6 +2,7 @@ package com.marrow.mc264;
 
 import com.marrow.hostcore.HostCoreRuntime;
 import com.marrow.hostcore.WorldRenderCodec;
+import com.marrow.hostcore.WorldRenderCodec.PlayerArm;
 import com.marrow.hostcore.WorldRenderCodec.UiEntity;
 import com.marrow.hostcore.WorldRenderCodec.WorldItem;
 import com.marrow.hostcore.WorldRenderCodec.WorldText;
@@ -30,6 +31,7 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.render.GuiRenderer;
 import net.minecraft.client.gui.render.pip.GuiEntityRenderer;
+import net.minecraft.client.model.player.PlayerModel;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.ProjectionMatrixBuffer;
 import net.minecraft.client.renderer.RenderPassLayouts;
@@ -39,6 +41,8 @@ import net.minecraft.client.renderer.block.BlockModelRenderState;
 import net.minecraft.client.renderer.block.BlockModelResolver;
 import net.minecraft.client.renderer.entity.DisplayRenderer;
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
+import net.minecraft.client.renderer.entity.player.AvatarRenderer;
+import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.client.renderer.entity.state.BoatRenderState;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 import net.minecraft.client.renderer.entity.state.LivingEntityRenderState;
@@ -62,6 +66,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntitySpawnReason;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.ItemDisplayContext;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.GameType;
@@ -104,6 +109,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
     private final ArrayList<WorldItem> mainHandItems = new ArrayList<>();
     private final ArrayList<WorldItem> offHandItems = new ArrayList<>();
     private final ArrayList<WorldItem> cameraItems = new ArrayList<>();
+    private final ArrayList<PlayerArm> playerArms = new ArrayList<>();
     private final ArrayList<WorldText> worldTexts = new ArrayList<>();
     private final ArrayList<UiEntity> uiEntities = new ArrayList<>();
 
@@ -250,6 +256,11 @@ public final class Mc264WorldItemText implements AutoCloseable {
         return cameraItems.size();
     }
 
+    /** Returns the queued {@code Gpu.player_arm_draw} count (for tests). */
+    public int pendingPlayerArmCount() {
+        return playerArms.size();
+    }
+
     /** Returns the queued world-space text count (for tests). */
     public int pendingWorldTextCount() {
         return worldTexts.size();
@@ -285,6 +296,14 @@ public final class Mc264WorldItemText implements AutoCloseable {
             if (cmd == null) return false;
             if (uiEntities.size() < WorldRenderCodec.MAX_UI_ENTITIES_PER_FRAME) {
                 uiEntities.add(cmd);
+            }
+            return true;
+        }
+        if (sub == WorldRenderCodec.MRHI_RES_PLAYER_ARM) {
+            PlayerArm cmd = WorldRenderCodec.decodePlayerArm(bb);
+            if (cmd == null) return false;
+            if (playerArms.size() < WorldRenderCodec.MAX_PLAYER_ARMS_PER_FRAME) {
+                playerArms.add(cmd);
             }
             return true;
         }
@@ -864,18 +883,88 @@ public final class Mc264WorldItemText implements AutoCloseable {
             && !detachedHideHand && !captureHideHand;
     }
 
+    /** Resolves {@code mainHand} against the local player's configured {@link HumanoidArm}. */
+    static HumanoidArm resolvePlayerArm(HumanoidArm playerMainArm, boolean mainHand) {
+        HumanoidArm base = playerMainArm != null ? playerMainArm : HumanoidArm.RIGHT;
+        return mainHand ? base : base.getOpposite();
+    }
+
     /**
-     * Renders queued {@link WorldRenderCodec#SPACE_CAMERA} items right after
-     * {@code GameRenderer.renderItemInHand} inside {@code render3dHud}, using the already-bound
-     * unscaled {@code hudFov} projection and cleared 3D HUD {@code depthView} with no vanilla hand
-     * swing, bob, hurt tilt, or equip offset. Still draws when {@code Gpu.set_hand_hidden(true)}
-     * is active.
+     * Submits queued {@code Gpu.player_arm_draw} arms into {@code levelTarget} using vanilla's
+     * {@link AvatarRenderer#submitRightHand} / {@link AvatarRenderer#submitLeftHand} (matching
+     * {@code FirstPersonHandsAndItemsRenderer.submitPlayerHand} for skin, slim/wide model, and
+     * sleeve layers), lit at {@code camera.pos}. Returns the number of submitted arms.
+     */
+    private int submitPlayerArms(
+        Minecraft mc, ClientLevel level, CameraRenderState camera,
+        PlayerRenderState player, Matrix4f invViewRot, SubmitNodeCollector levelTarget
+    ) {
+        if (playerArms.isEmpty()) return 0;
+        AvatarRenderState avatar = player.avatarRenderState;
+        if (avatar == null || avatar.isInvisible || avatar.skin == null || avatar.skin.body() == null) {
+            return 0;
+        }
+        Identifier skinTex = avatar.skin.body().texturePath();
+        EntityRenderDispatcher erd = mc.getEntityRenderDispatcher();
+        if (skinTex == null || erd == null) return 0;
+        AvatarRenderer<?> renderer = erd.getRenderer(avatar);
+        if (renderer == null) return 0;
+
+        HumanoidArm playerMainArm = avatar.mainArm != null
+            ? avatar.mainArm
+            : (mc.player != null ? mc.player.getMainArm() : HumanoidArm.RIGHT);
+        Vec3 camPos = camera.pos;
+        int armLight = resolvePackedLight(
+            level, posScratch, camPos.x, camPos.y, camPos.z, 0, 0, false, true, false);
+
+        int submitted = 0;
+        for (int i = 0, n = playerArms.size(); i < n; i++) {
+            PlayerArm arm = playerArms.get(i);
+            HumanoidArm side = resolvePlayerArm(playerMainArm, arm.mainHand());
+            quatScratch.set(arm.qx(), arm.qy(), arm.qz(), arm.qw()).normalize();
+            poseStack.pushPose();
+            try {
+                if (invViewRot != null) {
+                    poseStack.mulPose(invViewRot);
+                }
+                poseStack.translate(arm.x(), arm.y(), arm.z());
+                poseStack.rotate(quatScratch);
+                poseStack.scale(arm.sx(), arm.sy(), arm.sz());
+                if (side == HumanoidArm.RIGHT) {
+                    renderer.submitRightHand(poseStack, levelTarget, armLight, skinTex, avatar.showRightSleeve);
+                } else {
+                    renderer.submitLeftHand(poseStack, levelTarget, armLight, skinTex, avatar.showLeftSleeve);
+                }
+                submitted++;
+            } finally {
+                poseStack.popPose();
+            }
+        }
+        // AvatarRenderer.submitHand sets both leftSleeve.visible and rightSleeve.visible to the
+        // single arm's flag while submitModelPart retains the ModelPart lazily until prepareFrame.
+        // Restore each sleeve independently so drawing both arms in one pass honors asymmetric toggles.
+        if (submitted > 0) {
+            PlayerModel model = renderer.getModel();
+            if (model != null) {
+                model.rightSleeve.visible = avatar.showRightSleeve;
+                model.leftSleeve.visible = avatar.showLeftSleeve;
+            }
+        }
+        return submitted;
+    }
+
+    /**
+     * Renders queued {@link WorldRenderCodec#SPACE_CAMERA} items and {@code Gpu.player_arm_draw}
+     * arms right after {@code GameRenderer.renderItemInHand} inside {@code render3dHud}, using the
+     * already-bound unscaled {@code hudFov} projection and cleared 3D HUD {@code depthView} with no
+     * vanilla hand swing, bob, hurt tilt, or equip offset. Still draws when
+     * {@code Gpu.set_hand_hidden(true)} is active.
      */
     public void flushCameraSpace(
         Minecraft mc, HostCoreRuntime runtime,
         CameraRenderState camera, PlayerRenderState player, GpuTextureView depthView
     ) {
-        if (cameraItems.isEmpty()) {
+        if (cameraItems.isEmpty() && playerArms.isEmpty()) {
             return;
         }
         try {
@@ -900,10 +989,10 @@ public final class Mc264WorldItemText implements AutoCloseable {
             GpuDevice device = RenderSystem.tryGetDevice();
             RenderTarget rt = mc.gameRenderer.mainRenderTarget();
             FeatureRenderDispatcher frd = mc.gameRenderer.featureRenderDispatcher();
-            ItemModelResolver imr = mc.getItemModelResolver();
-            if (device == null || rt == null || frd == null || imr == null) return;
+            if (device == null || rt == null || frd == null) return;
             GpuTextureView color = rt.getColorTextureView();
             if (color == null) return;
+            ItemModelResolver imr = cameraItems.isEmpty() ? null : mc.getItemModelResolver();
 
             boolean hasViewRot = camera.viewRotationMatrix != null
                 && Math.abs(camera.viewRotationMatrix.determinant()) > 1.0e-6f;
@@ -920,14 +1009,17 @@ public final class Mc264WorldItemText implements AutoCloseable {
             int levelCount = 0;
             int flatCount = 0;
             int gui3dCount = 0;
-            for (int i = 0, n = cameraItems.size(); i < n; i++) {
-                switch (submitItem(cameraItems.get(i), mc, imr, level, camera, levelNodes, true, invViewRot)) {
-                    case LEVEL -> levelCount++;
-                    case FLAT -> flatCount++;
-                    case GUI_3D -> gui3dCount++;
-                    case NONE -> { }
+            if (imr != null) {
+                for (int i = 0, n = cameraItems.size(); i < n; i++) {
+                    switch (submitItem(cameraItems.get(i), mc, imr, level, camera, levelNodes, true, invViewRot)) {
+                        case LEVEL -> levelCount++;
+                        case FLAT -> flatCount++;
+                        case GUI_3D -> gui3dCount++;
+                        case NONE -> { }
+                    }
                 }
             }
+            levelCount += submitPlayerArms(mc, level, camera, player, invViewRot, levelNodes);
             if (levelCount == 0 && flatCount == 0 && gui3dCount == 0) {
                 return;
             }
@@ -972,6 +1064,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
             warnWorldFail(runtime, ex);
         } finally {
             cameraItems.clear();
+            playerArms.clear();
             itemStateCursor = 0;
             blockStateCursor = 0;
         }
@@ -1200,6 +1293,7 @@ public final class Mc264WorldItemText implements AutoCloseable {
         mainHandItems.clear();
         offHandItems.clear();
         cameraItems.clear();
+        playerArms.clear();
         worldTexts.clear();
         uiEntities.clear();
         clearPendingWorldEntities();

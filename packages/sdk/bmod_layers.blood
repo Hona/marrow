@@ -5534,6 +5534,16 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): Gpu needs { VtableInvoker } {
         let empty: [u8; 0] = []
         bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_DROPPED_INSTANCES, empty)
     }
+    fn player_arm_draw(main_hand: bool, pos: [f32; 3], quat: [f32; 4], scale: [f32; 3]) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !player_arm_args_valid(pos, quat, scale) {
+            return false
+        }
+        let req: [u8; 44] = [0u8; 44]
+        if !encode_player_arm_req(mut req, main_hand, pos, quat, scale) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_PLAYER_ARM_DRAW, req)
+    }
     fn set_smooth_camera_override(mode: u8) -> bool {
         if !bmod_can_call(ctx, abi_vtable.SVC_GPU) || !smooth_camera_mode_valid(mode) { return false }
         let req: [u8; 1] = [mode]

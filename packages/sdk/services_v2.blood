@@ -2716,8 +2716,8 @@ pub shareable service Gpu {
     /// quarantine, disconnect, or shutdown. Returns `false` for invalid modes (`> 2`) or denial.
     fn set_smooth_camera_override(mode: u8) -> bool
     /// Requests hiding the vanilla first-person hands and held items while preserving
-    /// `WORLD_ITEM_SPACE_CAMERA` draws, screen effects (fire, water, in-wall), the 2D HUD, and
-    /// third-person rendering.
+    /// `WORLD_ITEM_SPACE_CAMERA` and `Gpu.player_arm_draw` draws, screen effects (fire, water,
+    /// in-wall), the 2D HUD, and third-person rendering.
     ///
     /// OR-composed across active mods and auto-cleared on mod disable, reload, unload, quarantine,
     /// disconnect, or shutdown.
@@ -3139,6 +3139,30 @@ pub shareable service Gpu {
     /// Replaced on the next finished frame and cleared on mod disable, reload, unload, quarantine,
     /// pack swap, world clear, or shutdown. Client-only.
     fn dropped_instances() -> u32
+    /// Queues the local player's own first-person arm (skin texture, slim or wide model, and outer
+    /// sleeve layer) for the current frame in the exact same coordinate space and hand pass as
+    /// `WORLD_ITEM_SPACE_CAMERA` (`+X` right, `+Y` up, `-Z` forward, unscaled `hud_fov_deg`
+    /// projection, cleared 3D HUD depth buffer, packed world light sampled at the camera).
+    ///
+    /// `main_hand` picks the player's configured main arm (`true`) or opposite off-hand arm
+    /// (`false`), respecting left-handed players. `pos`, `quat` (`[x, y, z, w]`, normalized by the
+    /// host), and `scale` transform the vanilla `AvatarRenderer.submitRightHand` / `submitLeftHand`
+    /// arm model part directly (right-arm pivot `(-5/16, 2/16, 0)` with `zRot = +0.1` rad, left-arm
+    /// pivot `(+5/16, 2/16, 0)` with `zRot = -0.1` rad, extending along `+Y` from `-2/16` to
+    /// `+10/16` blocks). Like vanilla first-person arms, worn chestplate armor is not drawn, and
+    /// the arm is skipped while the player is invisible.
+    ///
+    /// Call from `on_world_render_instanced` or `on_frame_begin`. Still renders while
+    /// `Gpu.set_hand_hidden(true)` is active, and shares depth with `WORLD_ITEM_SPACE_CAMERA` items
+    /// in the same pass. Returns `false` on the server (denied with `SVC_ERR_DENIED`), without
+    /// `.Render`, on invalid/non-finite arguments (zero `quat`, zero `scale`, or `|scale| > 64.0`),
+    /// when `PLAYER_ARM_MAX_PER_FRAME` (`16`) is reached, when no client command ring is available
+    /// or it is full, when the mirrored camera state is not in-world, is panoramic, or is not
+    /// first-person, or when a detached camera is active without `CAM_DETACH_HAND_FOLLOW_CAMERA`.
+    /// Queued arms are also skipped at flush time while sleeping, in spectator mode, with the HUD
+    /// hidden, during a `CAPTURE_FLAG_HIDE_HAND` capture, or when the local player is invisible or
+    /// has no extracted skin. Client-only.
+    fn player_arm_draw(main_hand: bool, pos: [f32; 3], quat: [f32; 4], scale: [f32; 3]) -> bool
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
