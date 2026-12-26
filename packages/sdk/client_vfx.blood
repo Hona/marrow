@@ -618,6 +618,75 @@ pub fn decode_client_block_event(src: [u8]) -> Option<ClientBlockEvent> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// `WorldRead.client_entity_events` (bounded 256-entry cursor ring)
+// ---------------------------------------------------------------------------
+
+/// `ClientEntityEvent.event_id`: entity was protected from death by a totem of undying
+/// (vanilla `EntityEvent.PROTECTED_FROM_DEATH = 35`). Distinct from the server-side
+/// `HOOK_ENTITY_EVENT` `u32` kinds (`ENTITY_EVENT_HURT`..`ENTITY_EVENT_ITEM_IN_FLUID`).
+pub const ENTITY_EVENT_TOTEM_USED: u8 = 35u8
+
+/// Capacity of the host's bounded `ClientEntityEvent` ring.
+pub const CLIENT_ENT_RING_CAP: u64 = 256u64
+/// Maximum `ClientEntityEvent` entries returned in one `WorldRead.client_entity_events` call.
+pub const CLIENT_ENT_POLL_MAX: u64 = 128u64
+/// Fixed little-endian wire size of one `ClientEntityEvent` (`24` bytes).
+pub const CLIENT_ENT_EVENT_WIRE_BYTES: u64 = 24u64
+/// Client ticks a demand-activated client event ring stays armed after its most recent read.
+pub const CLIENT_EVENT_RING_ARM_TICKS: u32 = 200u32
+
+/// Client-side entity status event from `ClientboundEntityEventPacket`, read via
+/// `WorldRead.client_entity_events`.
+@derive(Copy, Eq)
+pub struct ClientEntityEvent {
+    /// Strictly monotonic sequence number (pass the last seen `seq` as `after_seq`).
+    pub seq: u64
+    /// Target entity resolved in the client level when the packet ran on the client thread.
+    pub entity: ai.EntityId
+    /// Raw unsigned vanilla `EntityEvent` byte (for example `ENTITY_EVENT_TOTEM_USED` = `35`).
+    pub event_id: u8
+}
+
+/// Returns a zeroed `ClientEntityEvent`.
+@budget(max_heap_allocs: 0)
+pub fn client_entity_event_empty() -> ClientEntityEvent {
+    ClientEntityEvent {
+        seq: 0u64,
+        entity: ai.ENTITY_NULL,
+        event_id: 0u8,
+    }
+}
+
+/// Encodes `e` into `dst[0..24]` in little-endian order; returns `false` if `dst.len() < 24`.
+@budget(max_heap_allocs: 0)
+pub fn encode_client_entity_event(e: ClientEntityEvent, mut dst: [u8]) -> bool {
+    if dst.len() < CLIENT_ENT_EVENT_WIRE_BYTES {
+        return false
+    }
+    wire.put_u64_le(mut dst, 0u64, e.seq)
+    wire.put_u64_le(mut dst, 8u64, e.entity.bits)
+    dst[16u64] = e.event_id
+    dst[17u64] = 0u8
+    dst[18u64] = 0u8
+    dst[19u64] = 0u8
+    wire.put_u32_le(mut dst, 20u64, 0u32)
+    true
+}
+
+/// Decodes one 24-byte `ClientEntityEvent` from `src[0..24]`, or `.None` if truncated.
+@budget(max_heap_allocs: 0)
+pub fn decode_client_entity_event(src: [u8]) -> Option<ClientEntityEvent> {
+    if src.len() < CLIENT_ENT_EVENT_WIRE_BYTES {
+        return .None
+    }
+    .Some(ClientEntityEvent {
+        seq: wire.get_u64_le(src, 0u64),
+        entity: ai.EntityId { bits: wire.get_u64_le(src, 8u64) },
+        event_id: src[16u64],
+    })
+}
+
 @budget(max_heap_allocs: 0)
 priv fn cv_safe_f32(v: f32) -> f32 {
     if std.f32.is_finite(v) { v } else { 0.0f32 }
@@ -685,6 +754,10 @@ pub struct SimClientVfxState {
     pub block_events: Vec<ClientBlockEvent>
     /// Next sequence number assigned by `sim_push_client_block_event`.
     pub next_blk_seq: u64
+    /// Bounded simulated `ClientEntityEvent` ring (up to 256 entries).
+    pub entity_events: Vec<ClientEntityEvent>
+    /// Next sequence number assigned by `sim_push_client_entity_event`.
+    pub next_ent_seq: u64
     /// Next sequence number assigned by `sim_push_intercepted_particle`.
     pub next_intercept_seq: u64
     /// Per-mod-slot `WEATHER_SUPPRESS_*` bitmasks.
@@ -719,6 +792,8 @@ pub fn sim_client_vfx_state_new() -> SimClientVfxState {
         next_dmg_seq: 1u64,
         block_events: Vec.new<ClientBlockEvent>(),
         next_blk_seq: 1u64,
+        entity_events: Vec.new<ClientEntityEvent>(),
+        next_ent_seq: 1u64,
         next_intercept_seq: 1u64,
         weather_suppress_by_slot: Map.new<u32, u32>(),
         weather_suppress_mask: 0u32,
@@ -861,6 +936,21 @@ pub fn sim_push_client_block_event(s: std.sync.Shared<std.sync.Mutex<SimState>>,
             let _ = try { let _d = st.client_vfx.block_events.remove(0u64)?; true } catch { std.NotFound { .. } => false }
         }
         st.client_vfx.block_events.push(rec)
+        seq
+    })
+}
+
+/// Appends a simulated `ClientEntityEvent` (assigning a monotonic `seq`) and returns its `seq`.
+pub fn sim_push_client_entity_event(s: std.sync.Shared<std.sync.Mutex<SimState>>, ev: ClientEntityEvent) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        let rec: ClientEntityEvent = ev
+        let seq: u64 = st.client_vfx.next_ent_seq
+        st.client_vfx.next_ent_seq = seq + 1u64
+        rec.seq = seq
+        if st.client_vfx.entity_events.len() >= CLIENT_ENT_RING_CAP {
+            let _ = try { let _d = st.client_vfx.entity_events.remove(0u64)?; true } catch { std.NotFound { .. } => false }
+        }
+        st.client_vfx.entity_events.push(rec)
         seq
     })
 }
@@ -1019,6 +1109,23 @@ pub fn sim_client_block_events_locked(st: SimState, after_seq: u64, max_n: u64) 
     while i < st.client_vfx.block_events.len() && out.len() < cap {
         if st.client_vfx.block_events[i].seq > after_seq {
             out.push(st.client_vfx.block_events[i])
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Locked `SimState` implementation of `WorldRead.client_entity_events`.
+pub fn sim_client_entity_events_locked(st: SimState, after_seq: u64, max_n: u64) -> Vec<ClientEntityEvent> {
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_WORLD_READ) == 0u64 || max_n == 0u64 {
+        return Vec.new<ClientEntityEvent>()
+    }
+    let cap: u64 = if max_n < CLIENT_ENT_POLL_MAX { max_n } else { CLIENT_ENT_POLL_MAX }
+    let out: Vec<ClientEntityEvent> = Vec.new<ClientEntityEvent>()
+    let i: u64 = 0u64
+    while i < st.client_vfx.entity_events.len() && out.len() < cap {
+        if st.client_vfx.entity_events[i].seq > after_seq {
+            out.push(st.client_vfx.entity_events[i])
         }
         i += 1u64
     }

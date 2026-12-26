@@ -3817,6 +3817,14 @@ pub shareable service WorldRead {
     /// Copies up to `min(out.len(), CLIENT_BLK_POLL_MAX)` client-side block attack, local destroy, local
     /// place, and integrated-server leaf-decay events with `seq > after_seq` from the bounded 256-entry ring. Client-only.
     fn client_block_events(after_seq: u64, mut out: [ClientBlockEvent]) -> u32
+    /// Copies up to `min(out.len(), CLIENT_ENT_POLL_MAX)` client-side `ClientboundEntityEventPacket`
+    /// events (such as `ENTITY_EVENT_TOTEM_USED` = `35`) with `seq > after_seq` from the bounded
+    /// 256-entry ring (cleared on world swap/disconnect; `seq` stays monotonic). Demand-activated on
+    /// live hosts: the first client read with a non-empty `out` arms recording for
+    /// `CLIENT_EVENT_RING_ARM_TICKS` (200) client ticks while a mod holds `.WorldRead`, and each
+    /// read refreshes that window (disarmed on disconnect). Client-only; returns `0` on server hooks
+    /// and dedicated servers.
+    fn client_entity_events(after_seq: u64, mut out: [ClientEntityEvent]) -> u32
     /// Queries the vanilla scoreboard `PlayerTeam` for an online player UUID on either `.Server` or
     /// `.Client` (including remote online players outside entity-tracking range). Writes the
     /// encoded 24-byte header + 4 UTF-8 slices into `out` (decode with `marrow.decode_player_team`),

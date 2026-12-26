@@ -9947,6 +9947,13 @@ public final class Mc264HooksTest {
                 && hook.targetOwner().equals(Mc264Hooks.WORLD_IDENTITY_CLIENT)
                 && hook.targetName().equals("onClientRespawn")),
             "client hooks ClientPacketListener.handleRespawn tail");
+        check(Mc264Hooks.hooksFor(Mc264Hooks.CLS_CLIENT_PACKET_LISTENER, false).stream().anyMatch(hook ->
+            hook.methodName().equals("handleEntityEvent")
+                && hook.methodDesc().equals("(Lnet/minecraft/network/protocol/game/ClientboundEntityEventPacket;)V")
+                && hook.point() == ClassFileHooker.Point.AFTER_INVOKE
+                && hook.targetOwner().equals(Mc264Hooks.CLIENT_PARTICLES)
+                && hook.targetName().equals("onClientEntityEvent")),
+            "client hooks ClientPacketListener.handleEntityEvent after ensureRunningOnSameThread");
         testHudAndBlockChangeMirrors();
         check(Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, false), "client targets LevelRenderer");
         check(!Mc264Hooks.isTargetClass(Mc264Hooks.CLS_LEVEL_RENDERER, true), "dedicated server skips LevelRenderer");
@@ -11541,6 +11548,28 @@ public final class Mc264HooksTest {
                             check(setLvlIdx >= 0 && hookIdx > setLvlIdx,
                                 "patched 26.4.1 ClientPacketListener." + spec[0] + " calls " + spec[2]
                                     + " after Minecraft.setLevel: " + order);
+                        }
+                        for (String[] spec : new String[][] {
+                            { "handleEntityEvent", "(Lnet/minecraft/network/protocol/game/ClientboundEntityEventPacket;)V", "onClientEntityEvent" },
+                        }) {
+                            java.util.List<String> order = new java.util.ArrayList<>();
+                            for (java.lang.classfile.MethodModel mm : java.lang.classfile.ClassFile.of().parse(patched).methods()) {
+                                if (spec[0].equals(mm.methodName().stringValue())
+                                    && spec[1].equals(mm.methodType().stringValue())
+                                    && mm.code().isPresent()) {
+                                    for (java.lang.classfile.CodeElement ce : mm.code().get()) {
+                                        if (ce instanceof java.lang.classfile.instruction.InvokeInstruction inv) {
+                                            order.add(inv.owner().asInternalName() + "." + inv.name().stringValue());
+                                        }
+                                    }
+                                }
+                            }
+                            int ensureIdx = order.indexOf("net/minecraft/network/protocol/PacketUtils.ensureRunningOnSameThread");
+                            int hookIdx = order.indexOf(Mc264Hooks.CLIENT_PARTICLES + "." + spec[2]);
+                            int lastHookIdx = order.lastIndexOf(Mc264Hooks.CLIENT_PARTICLES + "." + spec[2]);
+                            check(ensureIdx >= 0 && hookIdx == ensureIdx + 1 && hookIdx == lastHookIdx,
+                                "patched 26.4.1 ClientPacketListener." + spec[0] + " calls " + spec[2]
+                                    + " once immediately after ensureRunningOnSameThread: " + order);
                         }
                         check(Mc264Hooks.patchClass(internal, raw, true, resolver) == null,
                             "dedicated server skips patching 26.4.1 ClientPacketListener");

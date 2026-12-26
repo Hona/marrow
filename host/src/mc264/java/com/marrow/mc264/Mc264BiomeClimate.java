@@ -136,6 +136,16 @@ public final class Mc264BiomeClimate {
     private static int blkCount;
     private static long blkNextSeq = 1L;
 
+    // ---- Bounded demand-activated ClientEntityEvent ring (256 entries x 24 B, flat/lazy) ----
+
+    private static final Object ENT_LOCK = new Object();
+    private static byte[] entRing;
+    private static long[] entSeq;
+    private static int entHead;
+    private static int entCount;
+    private static long entNextSeq = 1L;
+    private static volatile int entArmedTicks;
+
     private Mc264BiomeClimate() {}
 
     static void setClientLookup(ClientLookup lookup) {
@@ -151,7 +161,7 @@ public final class Mc264BiomeClimate {
         return cl.clientEntityById(mcId);
     }
 
-    /** Clears both bounded client event rings while keeping sequence numbers strictly monotonic. */
+    /** Clears all bounded client event rings while keeping sequence numbers strictly monotonic. */
     static void clearRings() {
         synchronized (DMG_LOCK) {
             for (int i = 0; i < DMG_RING.length; i++) {
@@ -169,6 +179,38 @@ public final class Mc264BiomeClimate {
             blkHead = 0;
             blkCount = 0;
         }
+        synchronized (ENT_LOCK) {
+            if (entSeq != null) {
+                for (int i = 0; i < entSeq.length; i++) {
+                    entSeq[i] = 0L;
+                }
+            }
+            entHead = 0;
+            entCount = 0;
+        }
+    }
+
+    /** Disarms demand-activated client event rings (called on disconnect or shutdown). */
+    static void disarmClientEventRings() {
+        synchronized (ENT_LOCK) {
+            entArmedTicks = 0;
+        }
+    }
+
+    /** Steps down demand-activated client event ring TTLs once per client tick. */
+    static void tickClientEventRings() {
+        if (entArmedTicks > 0) {
+            synchronized (ENT_LOCK) {
+                if (entArmedTicks > 0) {
+                    entArmedTicks--;
+                }
+            }
+        }
+    }
+
+    /** Returns {@code true} when a client mod recently read {@code WorldRead.client_entity_events}. */
+    static boolean isEntityEventsArmed() {
+        return entArmedTicks > 0;
     }
 
     // ---- PART_FLAG_CONFIG_GATED (.bcfg pre-freeze opt-out) ----
@@ -861,5 +903,54 @@ public final class Mc264BiomeClimate {
         }
         PlayerOpsCodec.putLe32(out, 0, copied);
         return 4 + copied * ClientVfxCodec.CLIENT_BLK_EVENT_BYTES;
+    }
+
+    // ---- Client-side entity status event ring (256 entries x 24 B) ----
+
+    static long pushEntityEvent(long entityId, int eventId) {
+        synchronized (ENT_LOCK) {
+            if (entRing == null) {
+                entRing = new byte[ClientVfxCodec.CLIENT_ENT_RING_CAP * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES];
+                entSeq = new long[ClientVfxCodec.CLIENT_ENT_RING_CAP];
+            }
+            long seq = entNextSeq++;
+            int off = entHead * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES;
+            ClientVfxCodec.encodeClientEntityEvent(entRing, off, seq, entityId, eventId);
+            entSeq[entHead] = seq;
+            entHead = (entHead + 1) % ClientVfxCodec.CLIENT_ENT_RING_CAP;
+            if (entCount < ClientVfxCodec.CLIENT_ENT_RING_CAP) {
+                entCount++;
+            }
+            return seq;
+        }
+    }
+
+    static int readEntityEvents(long afterSeq, int maxCount, byte[] out, int outCap) {
+        if (out == null || outCap < 4) {
+            return -1;
+        }
+        int cap = Math.min(Math.max(0, maxCount), ClientVfxCodec.CLIENT_ENT_POLL_MAX);
+        cap = Math.min(cap, (outCap - 4) / ClientVfxCodec.CLIENT_ENT_EVENT_BYTES);
+        int copied = 0;
+        synchronized (ENT_LOCK) {
+            entArmedTicks = ClientVfxCodec.CLIENT_EVENT_RING_ARM_TICKS;
+            if (entRing != null && entCount > 0) {
+                int ringCap = ClientVfxCodec.CLIENT_ENT_RING_CAP;
+                int start = (entHead - entCount + ringCap) % ringCap;
+                for (int i = 0; i < entCount && copied < cap; i++) {
+                    int idx = (start + i) % ringCap;
+                    if (Long.compareUnsigned(entSeq[idx], afterSeq) > 0) {
+                        System.arraycopy(
+                            entRing, idx * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES,
+                            out, 4 + copied * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES,
+                            ClientVfxCodec.CLIENT_ENT_EVENT_BYTES
+                        );
+                        copied++;
+                    }
+                }
+            }
+        }
+        PlayerOpsCodec.putLe32(out, 0, copied);
+        return 4 + copied * ClientVfxCodec.CLIENT_ENT_EVENT_BYTES;
     }
 }

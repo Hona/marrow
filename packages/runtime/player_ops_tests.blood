@@ -191,6 +191,9 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
         sys.SysC.msys_mem_write(in_addr, req_ev)
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_DAMAGE_EVENTS, in_addr, 12u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
         assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_BLOCK_EVENTS, in_addr, 12u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_ENTITY_EVENTS, in_addr, 12u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_DENIED
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_ENTITY_EVENTS, in_addr, 11u32, out_addr, 4u32, 0u64, bh) == abi_vtable.SVC_ERR_BAD_ARG
+        assert svc_dispatch_with_handles(abi_vtable.SVC_WORLD_READ, abi_vtable.SVC_BIT_WORLD_READ, flags, 0u64, 0u32, marrow.OP_WR_CLIENT_ENTITY_EVENTS, in_addr, 12u32, out_addr, 3u32, 0u64, bh) == abi_vtable.SVC_ERR_TOO_SMALL
         let req_bt: [u8; 24] = [0u8; 24]
         wire.put_u32_le(mut req_bt, 4u64, 1u32)
         sys.SysC.msys_mem_write(in_addr, req_bt)
@@ -199,7 +202,7 @@ test "player_ops MWM1, MEM1 ext, CFG_HOST_SYNC_CALL privacy, and vtable capabili
 }
 
 test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
-    let ops: [u32; 180] = [
+    let ops: [u32; 181] = [
         // 1..49: player / XP orb / entity inspect
         SYNC_OP_DAMAGE_PLAYER_ITEM,
         SYNC_OP_ENDER_CHEST_SLOTS,
@@ -291,6 +294,7 @@ test "CFG_HOST_SYNC_CALL opcodes are pairwise distinct and in reserved ranges" {
         SYNC_OP_SET_BLOCK_TINT_BATCH,
         SYNC_OP_WORLD_ENTITY_DRAW,
         SYNC_OP_SET_ENTITY_GLOW_OVERRIDES,
+        SYNC_OP_CLIENT_ENTITY_EVENTS,
         // 120..122: RWE1 batched redstone wire evaluator (HostCallCodec 100..199)
         HC_REDSTONE_WIRE_PROBE_BOX,
         HC_REDSTONE_WIRE_PROBE_BATCH,

@@ -17021,7 +17021,22 @@ public final class HostCoreRuntimeTest {
             HostAbi.MC_26_4_1, true).ok(), "i1090: prior 739-op SDK_SCHEMA_HASH stays compatible");        check(VersionPolicy.checkClotCompat("prev-740.clot",
             new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x8BB7922192F9E2EEL, 0L, 5141, "0.3.12"),
             HostAbi.MC_26_4_1, true).ok(), "i1026: prior 740-op SDK_SCHEMA_HASH stays compatible");
-        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 129, "i1026: at least 129 compatible ABI v4 hashes");
+        check(VersionPolicy.checkClotCompat("prev-741.clot",
+            new VersionPolicy.ClotMeta(HostAbi.MC_26_4_1, 4, 3, 1, 0x97E7035BE7E0B5EAL, 0L, 5141, "0.3.12"),
+            HostAbi.MC_26_4_1, true).ok(), "i1072: prior 741-op SDK_SCHEMA_HASH stays compatible");
+        check(VersionPolicy.compatibleSdkSchemaHashes().length >= 130, "i1072: at least 130 compatible ABI v4 hashes");
+        checkEq(424, ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS, "i1072: SYNC_OP_CLIENT_ENTITY_EVENTS == 424");
+        check(ClientVfxCodec.isClientSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 is client sync op");
+        check(!ClientVfxCodec.isCommonSyncOp(ClientVfxCodec.SYNC_OP_CLIENT_ENTITY_EVENTS), "i1072: 424 not common sync op");
+        check(!ClientVfxCodec.isClientSyncOp(425), "i1072: 425 unassigned");
+        byte[] entRec = new byte[ClientVfxCodec.CLIENT_ENT_EVENT_BYTES];
+        java.util.Arrays.fill(entRec, (byte) 0x7F);
+        ClientVfxCodec.encodeClientEntityEvent(entRec, 0, 99L, (1L << 32) | 42L, ClientVfxCodec.ENTITY_EVENT_TOTEM_USED);
+        checkEq(99L, PlayerOpsCodec.le64(entRec, 0), "i1072: ent seq");
+        checkEq((1L << 32) | 42L, PlayerOpsCodec.le64(entRec, 8), "i1072: ent id");
+        checkEq(35, entRec[16] & 0xFF, "i1072: ent event_id == 35");
+        check(entRec[17] == 0 && entRec[18] == 0 && entRec[19] == 0 && PlayerOpsCodec.le32(entRec, 20) == 0,
+            "i1072: ent reserved padding zeroed");
 
         // #1026: WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, decodeValidSignTextLine, and findPendingBlockWrite.
         checkEq(708, WorldGenCodec.SYNC_OP_SET_SIGN_TEXT, "i1026: SYNC_OP_SET_SIGN_TEXT == 708");
