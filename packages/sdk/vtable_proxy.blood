@@ -2819,7 +2819,9 @@ pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>):
     }
     fn cancel_event() {
         std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
-            st.event_cancelled = true
+            if st.current_event.hook_id != HOOK_ID_BLOCK_INTERACT_COMMITTED {
+                st.event_cancelled = true
+            }
         })
     }
     fn combat_info() -> CombatEventInfo {

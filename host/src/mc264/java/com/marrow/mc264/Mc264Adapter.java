@@ -229,6 +229,7 @@ import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.AbstractBedBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.DoublePlantBlock;
 import net.minecraft.world.level.block.DriedGhastBlock;
@@ -16016,6 +16017,159 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
     private static void beginVanillaUseItemOn(Mc264Adapter ad, ServerPlayer player, ServerLevel sl, BlockPos pos) {
         if (pos != null && isOnServerThread(sl)) {
             ad.playerOps.beginUseItemOn(player.getId(), dimensionId(sl), pos.getX(), pos.getY(), pos.getZ());
+        }
+    }
+
+    /**
+     * Per-thread {@code [depth, cancelled]} scope bracketing {@code BlockState.useItemOn} and
+     * {@code BlockState.useWithoutItem} inside {@code ServerPlayerGameMode.useItemOn}. Tracks
+     * whether a {@code MarrowBlock} or {@code MarrowBlockBases} {@code .BlockInteract} pre-hook
+     * cancelled/consumed the click (since both return {@code SUCCESS_SERVER} on cancel).
+     */
+    private static final ThreadLocal<int[]> BLOCK_INTERACT_SCOPE = ThreadLocal.withInitial(() -> new int[2]);
+
+    /** Marks the innermost active server block-interaction call as cancelled by {@code .BlockInteract}. */
+    static void noteBlockInteractCancelled() {
+        int[] scope = BLOCK_INTERACT_SCOPE.get();
+        if (scope[0] > 0) {
+            scope[1] = 1;
+        }
+    }
+
+    /**
+     * Redirect hook for {@code BlockState.useItemOn} inside {@code ServerPlayerGameMode.useItemOn}.
+     * Dispatches {@code .BlockInteractCommitted} when no {@code .BlockInteract} pre-hook cancelled
+     * and the returned {@link InteractionResult} consumes the action.
+     */
+    public static InteractionResult onBlockStateUseItemOn(
+        BlockState state,
+        ItemStack stack,
+        Level level,
+        Player player,
+        InteractionHand hand,
+        BlockHitResult hit
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || !(level instanceof ServerLevel sl) || !(player instanceof ServerPlayer sp)
+            || hand == null || hit == null || !ad.runtime.hasActiveExtHooks() || !isOnServerThread(sl)) {
+            return state.useItemOn(stack, level, player, hand, hit);
+        }
+        ItemStack heldSnapshot = (stack != null && !stack.isEmpty()) ? stack.copy() : ItemStack.EMPTY;
+        boolean sneaking = sp.isCrouching() || sp.isShiftKeyDown();
+        boolean creative = sp.isCreative();
+        int[] scope = BLOCK_INTERACT_SCOPE.get();
+        int prevCancelled = scope[1];
+        scope[0]++;
+        scope[1] = 0;
+        InteractionResult result;
+        boolean cancelled;
+        try {
+            result = state.useItemOn(stack, level, player, hand, hit);
+            cancelled = scope[1] != 0;
+        } finally {
+            scope[0]--;
+            scope[1] = prevCancelled;
+        }
+        if (!cancelled && result != null && result.consumesAction()) {
+            dispatchCommittedBlockInteract(ad, sp, sl, state, heldSnapshot, hand, hit, sneaking, creative);
+        }
+        return result;
+    }
+
+    /**
+     * Redirect hook for {@code BlockState.useWithoutItem} inside {@code ServerPlayerGameMode.useItemOn}.
+     * Dispatches {@code .BlockInteractCommitted} when no {@code .BlockInteract} pre-hook cancelled
+     * and the returned {@link InteractionResult} consumes the action.
+     */
+    public static InteractionResult onBlockStateUseWithoutItem(
+        BlockState state,
+        Level level,
+        Player player,
+        BlockHitResult hit,
+        ItemStack callStack
+    ) {
+        Mc264Adapter ad = active;
+        if (ad == null || !(level instanceof ServerLevel sl) || !(player instanceof ServerPlayer sp)
+            || hit == null || !ad.runtime.hasActiveExtHooks() || !isOnServerThread(sl)) {
+            return state.useWithoutItem(level, player, hit);
+        }
+        ItemStack heldSnapshot = (callStack != null && !callStack.isEmpty()) ? callStack.copy() : ItemStack.EMPTY;
+        boolean sneaking = sp.isCrouching() || sp.isShiftKeyDown();
+        boolean creative = sp.isCreative();
+        int[] scope = BLOCK_INTERACT_SCOPE.get();
+        int prevCancelled = scope[1];
+        scope[0]++;
+        scope[1] = 0;
+        InteractionResult result;
+        boolean cancelled;
+        try {
+            result = state.useWithoutItem(level, player, hit);
+            cancelled = scope[1] != 0;
+        } finally {
+            scope[0]--;
+            scope[1] = prevCancelled;
+        }
+        if (!cancelled && result != null && result.consumesAction()) {
+            dispatchCommittedBlockInteract(
+                ad, sp, sl, state, heldSnapshot, InteractionHand.MAIN_HAND, hit, sneaking, creative
+            );
+        }
+        return result;
+    }
+
+    private static void dispatchCommittedBlockInteract(
+        Mc264Adapter ad,
+        ServerPlayer sp,
+        ServerLevel sl,
+        BlockState preState,
+        ItemStack heldSnapshot,
+        InteractionHand hand,
+        BlockHitResult hit,
+        boolean sneaking,
+        boolean creative
+    ) {
+        BlockPos pos = hit.getBlockPos();
+        if (pos == null) {
+            return;
+        }
+        ad.playerOps.endUseItemOn();
+        BlockState postState = sl.getBlockState(pos);
+        if (postState != preState) {
+            markServerSectionDirty(sl, pos);
+        }
+        refreshActingPlayer(sp);
+        Block block = preState.getBlock();
+        Identifier blockId = BuiltInRegistries.BLOCK.getKey(block);
+        long blockHash = (blockId != null
+            && (block == Blocks.AIR || !blockId.equals(BuiltInRegistries.BLOCK.getDefaultKey())))
+            ? Xxh64.hash(blockId.toString())
+            : 0L;
+        int wireDefId = block instanceof MarrowBlockBases.MarrowBlockRef mb ? mb.wireDefId() : 0;
+        int stateMeta = 0;
+        if (block instanceof MarrowBlock mb) {
+            BlockState metaState = postState.getBlock() == block ? postState : preState;
+            int sk = mb.stateKeyFor(metaState);
+            stateMeta = sk == Msh2ShapeReader.STATE_DEFAULT ? 0 : (sk & 0x0FFF);
+        }
+        Direction face = hit.getDirection();
+        int flags = creative ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        HostCoreRuntime.EventHitSnapshot prevHit = Mc264BlockOps.stageHit(ad.runtime, pos, hit);
+        try {
+            ad.runtime.dispatchBlockInteractCommitted(
+                sp.getId(),
+                dimensionId(sl),
+                pos.getX(), pos.getY(), pos.getZ(),
+                face != null ? face.get3DDataValue() : 0,
+                hand.ordinal(),
+                sneaking,
+                flags,
+                wireDefId,
+                stateMeta,
+                blockHash,
+                heldSnapshot
+            );
+        } finally {
+            ad.runtime.popEventHit(prevHit);
         }
     }
 

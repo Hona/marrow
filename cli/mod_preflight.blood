@@ -1143,6 +1143,35 @@ test "cli_mod_preflight_hook_caps_and_examples" {
         mpf_write_case(d_ee_ok, ".WorldWrite", ".EntityEvent", "namespace demo\npub fn on_entity_event() needs { marrow.Core, marrow.WorldWrite } {}\n")
         assert check_mod_dir_manifest_hooks(d_ee_ok) is .Ok
 
+        // 9f2. .BlockInteractCommitted requires .WorldRead, 0-arg signature, and server-allowed services.
+        let d_bic_nocap: str = pjoin(base, "bic-nocap")
+        mpf_write_case(d_bic_nocap, "", ".BlockInteractCommitted", "namespace demo\npub fn on_block_interact_committed() {}\n")
+        match check_mod_dir_manifest_hooks(d_bic_nocap) {
+            .Err { error } => assert error.contains(".BlockInteractCommitted") && error.contains(".WorldRead"),
+            .Ok { .. } => assert false,
+        }
+        let d_bic_miss: str = pjoin(base, "bic-miss")
+        mpf_write_case(d_bic_miss, ".WorldRead", ".BlockInteractCommitted", "namespace demo\n")
+        match check_mod_dir_manifest_hooks(d_bic_miss) {
+            .Err { error } => assert error.contains("on_block_interact_committed()"),
+            .Ok { .. } => assert false,
+        }
+        let d_bic_arity: str = pjoin(base, "bic-arity")
+        mpf_write_case(d_bic_arity, ".WorldRead", ".BlockInteractCommitted", "namespace demo\npub fn on_block_interact_committed(_ev: marrow.EventContext) {}\n")
+        match check_mod_dir_manifest_hooks(d_bic_arity) {
+            .Err { error } => assert error.contains("must take 0 arguments"),
+            .Ok { .. } => assert false,
+        }
+        let d_bic_cli: str = pjoin(base, "bic-cli-svc")
+        mpf_write_case(d_bic_cli, ".WorldRead, .Hud", ".BlockInteractCommitted", "namespace demo\npub fn on_block_interact_committed() needs { marrow.Ui } {}\n")
+        match check_mod_dir_manifest_hooks(d_bic_cli) {
+            .Err { error } => assert error.contains("marrow.Ui") && error.contains("server hook"),
+            .Ok { .. } => assert false,
+        }
+        let d_bic_ok: str = pjoin(base, "bic-ok")
+        mpf_write_case(d_bic_ok, ".WorldRead, .WorldWrite", ".BlockInteractCommitted", "namespace demo\npub fn on_block_interact_committed() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {}\n")
+        assert check_mod_dir_manifest_hooks(d_bic_ok) is .Ok
+
         // 9g. .AudioTick validates on_audio_tick(dt_ms: u32) and restricts needs to Core/Audio/Mic/Net.
         let d_at_miss: str = pjoin(base, "at-miss")
         mpf_write_case(d_at_miss, ".Audio", ".AudioTick", "namespace demo\n")

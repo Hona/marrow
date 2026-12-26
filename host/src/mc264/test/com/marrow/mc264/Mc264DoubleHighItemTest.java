@@ -345,6 +345,7 @@ public final class Mc264DoubleHighItemTest {
             }
             testIssue954BlockPlaceCancelRollback();
             testIssue1089BevOpenChanged();
+            testIssue1091BlockInteractCommitted();
         }
 
         private static final class StubPlaceBackend implements NativeBackend {
@@ -439,6 +440,9 @@ public final class Mc264DoubleHighItemTest {
             @Override public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {}
             @Override public void blockEntityChanged(BlockPos pos) {}
             @Override public void updateNeighbourForOutputSignal(BlockPos pos, Block block) {}
+            @Override public net.minecraft.world.flag.FeatureFlagSet enabledFeatures() { return net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS; }
+            @Override public void playSound(Entity source, BlockPos pos, net.minecraft.sounds.SoundEvent sound, net.minecraft.sounds.SoundSource category, float volume, float pitch) {}
+            @Override public void gameEvent(net.minecraft.core.Holder<net.minecraft.world.level.gameevent.GameEvent> event, Vec3 pos, net.minecraft.world.level.gameevent.GameEvent.Context ctx) {}
             @Override public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
                 BlockPos imm = pos.immutable();
                 BlockState prev = getBlockState(imm);
@@ -1438,6 +1442,399 @@ public final class Mc264DoubleHighItemTest {
                 checkEq(1, events.size(), "i1089: guard resets after capped chain");
             } finally {
                 Mc264BlockLifecycle.reset();
+                adapter.uninstall();
+                rt.shutdown();
+            }
+        }
+
+        private static final class StubServerPlayer extends ServerPlayer implements Mc264FakePlayer.SynthAccess {
+            StubServerPlayer() { super(null, null, null, null); }
+            @Override public void marrow$setAttackStrengthTicker(int ticks) {}
+            @Override public void awardStat(net.minecraft.stats.Stat<?> stat, int amount) {}
+        }
+
+        private static net.minecraft.world.InteractionResult simulatePatchedUseItemOn(
+            ServerPlayer sp,
+            ServerLevel sl,
+            ItemStack stack,
+            InteractionHand hand,
+            BlockHitResult hit,
+            GameType gameType
+        ) {
+            net.minecraft.world.InteractionResult head = Mc264Adapter.onBeforeUseItemOn(sp, sl, stack, hand, hit, gameType);
+            if (head != null) {
+                return head;
+            }
+            try {
+                BlockState state = sl.getBlockState(hit.getBlockPos());
+                if (gameType == GameType.SPECTATOR) {
+                    return net.minecraft.world.InteractionResult.PASS;
+                }
+                boolean hasItem = !sp.getMainHandItem().isEmpty() || !sp.getOffhandItem().isEmpty();
+                if (!(sp.isSecondaryUseActive() && hasItem)) {
+                    net.minecraft.world.InteractionResult r1 = Mc264Adapter.onBlockStateUseItemOn(
+                        state, sp.getItemInHand(hand), sl, sp, hand, hit
+                    );
+                    if (r1.consumesAction()) {
+                        return r1;
+                    }
+                    if (r1 instanceof net.minecraft.world.InteractionResult.TryEmptyHandInteraction
+                        && hand == InteractionHand.MAIN_HAND) {
+                        net.minecraft.world.InteractionResult r2 = Mc264Adapter.onBlockStateUseWithoutItem(
+                            state, sl, sp, hit, stack
+                        );
+                        if (r2.consumesAction()) {
+                            return r2;
+                        }
+                    }
+                }
+                return net.minecraft.world.InteractionResult.PASS;
+            } finally {
+                Mc264Adapter.onAfterUseItemOn();
+            }
+        }
+
+        private static void testIssue1091BlockInteractCommitted() throws Exception {
+            Field uf = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+
+            StubPlaceBackend be = new StubPlaceBackend(NativeBackend.create());
+            HostCoreRuntime rt = new HostCoreRuntime(
+                be, Files.createTempDirectory("mc264-i1091"),
+                HostAbi.MC_26_4_1, true, false, true
+            );
+            Mc264Adapter adapter = new Mc264Adapter(rt);
+            adapter.install();
+            try {
+                check(rt.init(0L), "i1091: runtime init");
+                OffHeapRegion frame = rt.hostFrame();
+                Field capsOffF = HostCoreRuntime.class.getDeclaredField("HF_ACTIVE_CAPS_MASK");
+                capsOffF.setAccessible(true);
+                long capsOff = ((Number) capsOffF.get(null)).longValue();
+                final long bicWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG
+                    | HostCoreRuntime.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED;
+
+                Field ciqField = Mc264Adapter.class.getDeclaredField("chunkIngestQueue");
+                ciqField.setAccessible(true);
+                ChunkIngestQueue ciq = (ChunkIngestQueue) ciqField.get(adapter);
+                OffHeapRegion ciqRing = rt.initChunkIngestRing(65536L);
+                Runnable resetLoadedCol = () -> {
+                    ciq.reset();
+                    ciq.enqueueColumnLoad(0, 0, 0, 0, 8);
+                    ciq.drainFlagged(ciqRing, 16, 32, List.of(),
+                        (r, d, sx, sy, sz, gen, pe, extra) -> ChunkIngestQueue.WriteOutcome.WRITTEN);
+                };
+                resetLoadedCol.run();
+
+                DedicatedServer srv = allocUnsafe(unsafe, DedicatedServer.class);
+                setField(srv, MinecraftServer.class, "serverThread", Thread.currentThread());
+
+                MapServerLevel sl = allocUnsafe(unsafe, MapServerLevel.class);
+                setField(sl, Level.class, "isClientSide", false);
+                setField(sl, Level.class, "random", RandomSource.create(1091L));
+                setField(sl, Level.class, "dimension", Level.OVERWORLD);
+                sl.srv = srv;
+                sl.blocks = new HashMap<>();
+                sl.bes = new HashMap<>();
+                sl.setFlags = new ArrayList<>();
+                sl.setPositions = new ArrayList<>();
+                sl.gameTime = 100L;
+
+                ClientLevel dummyClient = allocUnsafe(unsafe, RecordingLevel.class);
+                setField(dummyClient, Level.class, "isClientSide", true);
+                setField(dummyClient, Level.class, "random", RandomSource.create(2L));
+                setField(dummyClient, Level.class, "dimension", Level.OVERWORLD);
+                MarrowEntity dataSrc = new MarrowEntity(EntityTypes.PIG, dummyClient, 1091, 0L, List.of(), false);
+
+                ServerPlayer sp = allocUnsafe(unsafe, StubServerPlayer.class);
+                EntityEquipment eq = new PlayerEquipment(sp);
+                Inventory inv = new Inventory(sp, eq);
+                inv.setSelectedSlot(0);
+                InventoryMenu invMenu = new InventoryMenu(inv, false, sp);
+                setField(sp, Entity.class, "id", 77);
+                setField(sp, Entity.class, "uuid", new UUID(0L, 77L));
+                setField(sp, Entity.class, "type", EntityTypes.PLAYER);
+                setField(sp, Entity.class, "level", sl);
+                setField(sp, Entity.class, "position", new Vec3(0.5, 64.0, 0.5));
+                setField(sp, Entity.class, "blockPosition", new BlockPos(0, 64, 0));
+                setField(sp, Entity.class, "entityData", dataSrc.getEntityData());
+                setField(sp, Entity.class, "firstTick", true);
+                setField(sp, LivingEntity.class, "equipment", eq);
+                setField(sp, LivingEntity.class, "useItem", ItemStack.EMPTY);
+                setField(sp, Player.class, "inventory", inv);
+                setField(sp, Player.class, "cooldowns", new ItemCooldowns());
+                Abilities abilities = new Abilities();
+                setField(sp, Player.class, "abilities", abilities);
+                setField(sp, Player.class, "inventoryMenu", invMenu);
+                setField(sp, Player.class, "containerMenu", invMenu);
+                ServerPlayerGameMode gm = new ServerPlayerGameMode(sp);
+                setField(gm, ServerPlayerGameMode.class, "gameModeForPlayer", GameType.SURVIVAL);
+                setField(sp, ServerPlayer.class, "gameMode", gm);
+                RecordingConnection conn = allocUnsafe(unsafe, RecordingConnection.class);
+                conn.sent = new ArrayList<>();
+                sp.connection = conn;
+
+                // Track mirror flush and whether the clicked section was already marked dirty.
+                final int[] flushCalls = new int[1];
+                final boolean[] dirtyAtFlush = new boolean[1];
+                rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                    flushCalls[0]++;
+                    dirtyAtFlush[0] = ciq.hasPendingSectionOrPriority(
+                        dim,
+                        WorldEventGate.unpackX(pos64) >> 4,
+                        WorldEventGate.unpackY(pos64) >> 4,
+                        WorldEventGate.unpackZ(pos64) >> 4
+                    );
+                });
+
+                final boolean[] cancelPre = new boolean[1];
+                final int[] preCount = new int[1];
+                final int[] bicCount = new int[1];
+                final int[] lastBicFlags = new int[1];
+                final int[] lastBicDefId = new int[1];
+                final long[] lastBicBlockHash = new long[1];
+                final long[] lastBicItemHash = new long[1];
+                final BlockState[] stateAtBic = new BlockState[1];
+                final BlockPos[] watchPos = new BlockPos[1];
+                long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+
+                be.onDispatch = hb -> {
+                    if (hb == HostAbi.HOOK_BLOCK_INTERACT) {
+                        preCount[0]++;
+                        return cancelPre[0] ? HostAbi.OUT_CANCEL_EVENT : 0;
+                    }
+                    if (hb == bicWord) {
+                        bicCount[0]++;
+                        checkEq(HostCoreRuntime.BLOCK_INTERACT_COMMITTED_MAGIC, frame.getInt(base), "i1091: MBI1 magic");
+                        lastBicFlags[0] = frame.getInt(base + 8L);
+                        lastBicDefId[0] = frame.getInt(base + 32L);
+                        lastBicBlockHash[0] = frame.getLong(base + 40L);
+                        lastBicItemHash[0] = frame.getLong(base + 48L);
+                        if (watchPos[0] != null) {
+                            stateAtBic[0] = sl.getBlockState(watchPos[0]);
+                        }
+                        // Return cancel bits to verify they are ignored on committed dispatch.
+                        return HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT;
+                    }
+                    return 0;
+                };
+
+                // 1. Unsubscribed (no EXT_HOOK_ACTIVE_BIT): door opens, zero committed dispatch, zero dirty mark.
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_BLOCK_INTERACT);
+                frame.putInt(capsOff, (int) HostAbi.CAP_WORLD_READ);
+                rt.syncHooksMask();
+                BlockPos pDoor = new BlockPos(1, 64, 1);
+                BlockHitResult hDoor = new BlockHitResult(new Vec3(1.5, 64.5, 1.0), Direction.NORTH, pDoor, false);
+                sl.blocks.put(pDoor, Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                resetLoadedCol.run();
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hDoor, GameType.SURVIVAL).consumesAction(),
+                    "i1091: unsubscribed oak door opens");
+                check(sl.getBlockState(pDoor).getValue(DoorBlock.OPEN), "i1091: oak door is open");
+                checkEq(1, preCount[0], "i1091: pre-hook ran once");
+                checkEq(0, bicCount[0], "i1091: unsubscribed committed hook skipped");
+                checkEq(0, ciq.pendingSectionCount(), "i1091: unsubscribed does not mark section dirty");
+
+                // Enable EXT_HOOK_ACTIVE_BIT for remaining cases.
+                frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_BLOCK_INTERACT | HostCoreRuntime.EXT_HOOK_ACTIVE_BIT);
+                rt.syncHooksMask();
+
+                // 2. Vanilla oak door cancelled by .BlockInteract: stays closed, committed does NOT fire.
+                sl.gameTime++; rt.onServerTick();
+                sl.blocks.put(pDoor, Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                cancelPre[0] = true;
+                preCount[0] = 0; bicCount[0] = 0;
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hDoor, GameType.SURVIVAL).consumesAction(),
+                    "i1091: cancelled door returns SUCCESS_SERVER");
+                check(!sl.getBlockState(pDoor).getValue(DoorBlock.OPEN), "i1091: cancelled door stays closed");
+                checkEq(1, preCount[0], "i1091: cancelled door ran pre-hook once");
+                checkEq(0, bicCount[0], "i1091: cancelled door skips committed hook");
+
+                // 3. Vanilla oak door allowed: opens, marks section dirty BEFORE flush, committed sees open=true.
+                sl.gameTime++; rt.onServerTick();
+                cancelPre[0] = false;
+                preCount[0] = 0; bicCount[0] = 0; flushCalls[0] = 0; dirtyAtFlush[0] = false;
+                watchPos[0] = pDoor;
+                resetLoadedCol.run();
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hDoor, GameType.SURVIVAL).consumesAction(),
+                    "i1091: allowed oak door opens");
+                checkEq(1, preCount[0], "i1091: pre-hook not double-fired");
+                checkEq(1, bicCount[0], "i1091: allowed oak door fires committed once");
+                check(dirtyAtFlush[0], "i1091: changed door section marked dirty before mirror flush");
+                check(stateAtBic[0] != null && stateAtBic[0].getValue(DoorBlock.OPEN), "i1091: committed sees door open=true");
+                check((lastBicFlags[0] & WorldEventGate.EV_FLAG_COMMITTED) != 0, "i1091: EV_FLAG_COMMITTED set");
+                checkEq(0, lastBicDefId[0], "i1091: vanilla block wireDefId=0");
+                checkEq(Xxh64.hash("minecraft:oak_door"), lastBicBlockHash[0], "i1091: oak_door block_hash");
+                checkEq(0L, lastBicItemHash[0], "i1091: empty hand item_hash=0");
+
+                // 4. Iron door (canOpenByHand=false) and stone: PASS -> committed does NOT fire.
+                for (Block refused : List.of(Blocks.IRON_DOOR, Blocks.IRON_TRAPDOOR, Blocks.STONE)) {
+                    sl.gameTime++; rt.onServerTick();
+                    BlockPos pr = new BlockPos(2, 64, 1);
+                    sl.blocks.put(pr, refused.defaultBlockState());
+                    BlockHitResult hr = new BlockHitResult(new Vec3(2.5, 64.5, 1.0), Direction.NORTH, pr, false);
+                    bicCount[0] = 0;
+                    check(!simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hr, GameType.SURVIVAL).consumesAction(),
+                        "i1091: refused block passes: " + refused);
+                    checkEq(0, bicCount[0], "i1091: refused block skips committed: " + refused);
+                }
+
+                // 5. Oak trapdoor, oak fence gate, and chest (vanilla 26.4.1 returns SUCCESS).
+                {
+                    sl.gameTime++; rt.onServerTick();
+                    BlockPos pt = new BlockPos(3, 64, 1);
+                    sl.blocks.put(pt, Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(BlockStateProperties.OPEN, false));
+                    BlockHitResult ht = new BlockHitResult(new Vec3(3.5, 64.5, 1.0), Direction.NORTH, pt, false);
+                    bicCount[0] = 0; watchPos[0] = pt;
+                    check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, ht, GameType.SURVIVAL).consumesAction(),
+                        "i1091: oak trapdoor accepted");
+                    checkEq(1, bicCount[0], "i1091: oak trapdoor fires committed");
+                    check(stateAtBic[0].getValue(BlockStateProperties.OPEN), "i1091: trapdoor open=true");
+
+                    sl.gameTime++; rt.onServerTick();
+                    BlockPos pg = new BlockPos(4, 64, 1);
+                    sl.blocks.put(pg, Blocks.OAK_FENCE_GATE.defaultBlockState().setValue(BlockStateProperties.OPEN, false));
+                    BlockHitResult hg = new BlockHitResult(new Vec3(4.5, 64.5, 1.0), Direction.NORTH, pg, false);
+                    bicCount[0] = 0; watchPos[0] = pg;
+                    check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hg, GameType.SURVIVAL).consumesAction(),
+                        "i1091: oak fence gate accepted");
+                    checkEq(1, bicCount[0], "i1091: oak fence gate fires committed");
+                    check(stateAtBic[0].getValue(BlockStateProperties.OPEN), "i1091: fence gate open=true");
+
+                    sl.gameTime++; rt.onServerTick();
+                    BlockPos pc = new BlockPos(5, 64, 1);
+                    sl.blocks.put(pc, Blocks.CHEST.defaultBlockState());
+                    // Block above chest avoids calling ServerPlayer.openMenu on Unsafe-allocated player
+                    // while still verifying ChestBlock.useWithoutItem's SUCCESS return in 26.4.1.
+                    sl.blocks.put(pc.above(), Blocks.STONE.defaultBlockState());
+                    BlockHitResult hc = new BlockHitResult(new Vec3(5.5, 64.5, 1.0), Direction.NORTH, pc, false);
+                    bicCount[0] = 0; watchPos[0] = pc;
+                    resetLoadedCol.run();
+                    check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hc, GameType.SURVIVAL).consumesAction(),
+                        "i1091: chest returns SUCCESS");
+                    checkEq(1, bicCount[0], "i1091: chest fires committed");
+                    checkEq(0, ciq.pendingSectionCount(), "i1091: unchanged chest does not dirty section");
+                }
+
+                // 6. MarrowDoorBlock (OAK): allowed fires with wireDefId; cancelled by .BlockInteract does NOT fire.
+                MarrowBlockBases.MarrowDoorBlock modOakDoor =
+                    new MarrowBlockBases.MarrowDoorBlock(21, BlockSetType.DEFAULT_WOOD, props("i1091_oak_door"), rt, null);
+                BlockPos pmd = new BlockPos(6, 64, 1);
+                BlockHitResult hmd = new BlockHitResult(new Vec3(6.5, 64.5, 1.0), Direction.NORTH, pmd, false);
+                sl.blocks.put(pmd, modOakDoor.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                sl.gameTime++; rt.onServerTick();
+                cancelPre[0] = true; bicCount[0] = 0;
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hmd, GameType.SURVIVAL).consumesAction(),
+                    "i1091: cancelled MarrowDoorBlock returns SUCCESS_SERVER");
+                check(!sl.getBlockState(pmd).getValue(DoorBlock.OPEN), "i1091: cancelled MarrowDoorBlock stays closed");
+                checkEq(0, bicCount[0], "i1091: cancelled MarrowDoorBlock does NOT fire committed");
+
+                sl.gameTime++; rt.onServerTick();
+                cancelPre[0] = false; bicCount[0] = 0; watchPos[0] = pmd;
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hmd, GameType.SURVIVAL).consumesAction(),
+                    "i1091: allowed MarrowDoorBlock opens");
+                checkEq(1, bicCount[0], "i1091: allowed MarrowDoorBlock fires committed");
+                checkEq(22, lastBicDefId[0], "i1091: MarrowDoorBlock wireDefId = defId + 1");
+                checkEq(0L, lastBicBlockHash[0], "i1091: unregistered MarrowDoorBlock avoids minecraft:air hash");
+                check(stateAtBic[0].getValue(DoorBlock.OPEN), "i1091: MarrowDoorBlock open=true at committed");
+
+                // 7. Plain MarrowBlock: neither cancelled/consumed nor uncancelled PASS fires committed.
+                MarrowBlock modCube = new MarrowBlock(22, props("i1091_cube"), true, null, null, rt);
+                BlockPos pmc = new BlockPos(7, 64, 1);
+                BlockHitResult hmc = new BlockHitResult(new Vec3(7.5, 64.5, 1.0), Direction.NORTH, pmc, false);
+                sl.blocks.put(pmc, modCube.defaultBlockState());
+                sl.gameTime++; rt.onServerTick();
+                cancelPre[0] = true; bicCount[0] = 0;
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hmc, GameType.SURVIVAL).consumesAction(),
+                    "i1091: cancelled MarrowBlock returns SUCCESS_SERVER");
+                checkEq(0, bicCount[0], "i1091: cancelled MarrowBlock skips committed");
+                sl.gameTime++; rt.onServerTick();
+                cancelPre[0] = false; bicCount[0] = 0;
+                check(!simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hmc, GameType.SURVIVAL).consumesAction(),
+                    "i1091: uncancelled MarrowBlock returns PASS");
+                checkEq(0, bicCount[0], "i1091: uncancelled MarrowBlock skips committed");
+
+                // 8. Nested scope isolation + holding item in MAIN_HAND on useWithoutItem.
+                bindEmpty(Identifier.parse("minecraft:stick"));
+                ItemStack stick = new ItemStack(Items.STICK, 1);
+                inv.setItem(0, stick);
+                sl.gameTime++; rt.onServerTick();
+                sl.blocks.put(pDoor, Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                cancelPre[0] = false; bicCount[0] = 0; watchPos[0] = pDoor;
+                check(simulatePatchedUseItemOn(sp, sl, stick, InteractionHand.MAIN_HAND, hDoor, GameType.SURVIVAL).consumesAction(),
+                    "i1091: oak door opens while holding stick");
+                checkEq(1, bicCount[0], "i1091: oak door with stick fires committed");
+                checkEq(Xxh64.hash("minecraft:stick"), lastBicItemHash[0], "i1091: held stick item_hash preserved");
+                inv.setItem(0, ItemStack.EMPTY);
+
+                // Calling noteBlockInteractCancelled outside any scope is a harmless no-op.
+                Mc264Adapter.noteBlockInteractCancelled();
+                sl.gameTime++; rt.onServerTick();
+                sl.blocks.put(pDoor, Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                bicCount[0] = 0;
+                check(simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hDoor, GameType.SURVIVAL).consumesAction(),
+                    "i1091: stray cancel note does not leak");
+                checkEq(1, bicCount[0], "i1091: next click still fires committed");
+
+                // 9. BlockState.useItemOn consuming a 1-count stack (flower pot + poppy) keeps
+                //    pre-click block_hash and item_hash while observing post-click potted_poppy.
+                {
+                    bindEmpty(Identifier.parse("minecraft:poppy"));
+                    BlockPos pp = new BlockPos(8, 64, 1);
+                    sl.blocks.put(pp, Blocks.FLOWER_POT.defaultBlockState());
+                    ItemStack poppy = new ItemStack(Items.POPPY, 1);
+                    inv.setItem(0, poppy);
+                    BlockHitResult hp = new BlockHitResult(new Vec3(8.5, 64.5, 1.0), Direction.UP, pp, false);
+                    sl.gameTime++; rt.onServerTick();
+                    cancelPre[0] = false; bicCount[0] = 0; watchPos[0] = pp;
+                    resetLoadedCol.run();
+                    check(simulatePatchedUseItemOn(sp, sl, poppy, InteractionHand.MAIN_HAND, hp, GameType.SURVIVAL).consumesAction(),
+                        "i1091: flower pot accepts poppy");
+                    check(poppy.isEmpty(), "i1091: poppy stack consumed");
+                    checkEq(1, bicCount[0], "i1091: flower pot fires committed");
+                    checkEq(Xxh64.hash("minecraft:flower_pot"), lastBicBlockHash[0], "i1091: clicked flower_pot block_hash");
+                    checkEq(Xxh64.hash("minecraft:poppy"), lastBicItemHash[0], "i1091: consumed poppy item_hash preserved");
+                    check(stateAtBic[0].is(Blocks.POTTED_POPPY), "i1091: committed sees potted_poppy");
+                    inv.setItem(0, ItemStack.EMPTY);
+                }
+
+                // 10. Nested scope isolation: outer cancelled does not suppress inner allowed,
+                //     and inner allowed does not clear outer cancelled.
+                {
+                    BlockPos pInner = new BlockPos(9, 64, 1);
+                    BlockPos pOuter = new BlockPos(10, 64, 1);
+                    sl.blocks.put(pInner, Blocks.OAK_DOOR.defaultBlockState().setValue(DoorBlock.OPEN, false));
+                    BlockHitResult hInner = new BlockHitResult(new Vec3(9.5, 64.5, 1.0), Direction.NORTH, pInner, false);
+                    Block outerBlock = new Block(props("i1091_outer")) {
+                        @Override
+                        protected net.minecraft.world.InteractionResult useWithoutItem(
+                            BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h
+                        ) {
+                            Mc264Adapter.noteBlockInteractCancelled();
+                            Mc264Adapter.onBlockStateUseWithoutItem(
+                                l.getBlockState(pInner), l, pl, hInner, ItemStack.EMPTY
+                            );
+                            return net.minecraft.world.InteractionResult.SUCCESS_SERVER;
+                        }
+                    };
+                    sl.blocks.put(pOuter, outerBlock.defaultBlockState());
+                    BlockHitResult hOuter = new BlockHitResult(new Vec3(10.5, 64.5, 1.0), Direction.NORTH, pOuter, false);
+                    sl.gameTime++; rt.onServerTick();
+                    bicCount[0] = 0; watchPos[0] = pInner;
+                    check(Mc264Adapter.onBlockStateUseWithoutItem(
+                        outerBlock.defaultBlockState(), sl, sp, hOuter, ItemStack.EMPTY
+                    ).consumesAction(), "i1091: outer returns SUCCESS_SERVER");
+                    checkEq(1, bicCount[0], "i1091: only inner allowed click fired committed");
+                    checkEq(Xxh64.hash("minecraft:oak_door"), lastBicBlockHash[0], "i1091: committed was inner oak_door");
+                    check(stateAtBic[0].getValue(DoorBlock.OPEN), "i1091: inner oak_door open=true");
+                }
+
+                // 11. Spectator mode does not fire committed.
+                sl.gameTime++; rt.onServerTick();
+                bicCount[0] = 0;
+                simulatePatchedUseItemOn(sp, sl, ItemStack.EMPTY, InteractionHand.MAIN_HAND, hDoor, GameType.SPECTATOR);
+                checkEq(0, bicCount[0], "i1091: spectator skips committed");
+            } finally {
                 adapter.uninstall();
                 rt.shutdown();
             }

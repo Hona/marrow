@@ -8300,6 +8300,17 @@ priv fn rt_dispatch_ext_hook_with_core(
             .Some(ev) => .Some(marrow.effect_apply_event_context(ev)),
             .None => .None,
         }
+    } else if ext_id == wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED {
+        match marrow.decode_block_interact_committed_event(mbox) {
+            .Some(ev) => {
+                let ctx: marrow.EventContext = ev
+                if ctx.block_hash == 0u64 && ctx.block_state_id != 0u32 {
+                    ctx.block_hash = rt_resolve_block_hash(core.clot_addrs, core.clot_lens, core.clot_gens, ctx.block_state_id)
+                }
+                .Some(ctx)
+            },
+            .None => .None,
+        }
     } else {
         .None
     }
@@ -8314,11 +8325,23 @@ priv fn rt_dispatch_ext_hook_with_core(
         return 0u32
     }
     let is_srv: bool = (ext_bit & manifest.EXT_HOOK_SERVER_MASK) != 0u64
+    let is_bic: bool = ext_id == wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED
     sync_bridge_from_core(mut core, is_srv, false, frame_addr)
     rt_set_bridge_current_event(ev_ctx)
+    if is_bic {
+        rt_load_bridge_event_hit(wire.EXT_HOOK_DISPATCH_TAG | ext_id.to_u64(), ev_ctx)
+    }
     let out_flags: u32 = dispatch_dynamic_ext_mods_with(mut core, frame_addr, ext_id, ext_bit)
+    if is_bic {
+        rt_clear_bridge_event_hit()
+    }
     rt_set_bridge_current_event(marrow.event_context_empty())
-    out_flags | flush_bridge_outputs(mut core, frame_addr)
+    let merged: u32 = out_flags | flush_bridge_outputs(mut core, frame_addr)
+    if is_bic {
+        merged & (~(wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT))
+    } else {
+        merged
+    }
 }
 
 priv fn set_clot_slot_with_gen(
@@ -11789,7 +11812,8 @@ priv fn rt_dispatch_pre_core(
             || hook_bit == wire.HOOK_BLOCK_BREAK
             || hook_bit == wire.HOOK_BLOCK_INTERACT
             || hook_bit == wire.HOOK_BLOCK_ATTACK
-            || hook_bit == (wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_EVENT.to_u64()))
+            || hook_bit == (wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_EVENT.to_u64())
+            || hook_bit == (wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED.to_u64()))
     let allow_non_tick_ingest: bool = !terrain_hook_on
         && world_read_on
         && !is_ingest_tick_hook

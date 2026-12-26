@@ -155,7 +155,7 @@ pub const TAG_KIND_STRUCTURE: u8 = 5u8
 pub const TAG_KIND_COUNT: u8 = 6u8
 
 /// Exact normalized block-local hit coordinates (`[0.0, 1.0]`) for the active
-/// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`.
+/// `HOOK_BLOCK_INTERACT`, `.BlockInteractCommitted`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`.
 @derive(Copy, Eq)
 pub struct EventHit {
     /// Block-local X offset `clamp(loc.x - pos.x, 0.0, 1.0)`.
@@ -761,6 +761,112 @@ pub fn SimBlockOpsState.new() -> SimBlockOpsState {
         named_loot_tables: Map.new<u64, Vec<LootStack>>(),
         named_tags: Vec.new<SimNamedTag>(),
     }
+}
+
+/// Fixed little-endian byte size of an `MBI1` `.BlockInteractCommitted` mailbox payload (`64` bytes).
+pub const BLOCK_INTERACT_COMMITTED_BYTES: u64 = wire.BLOCK_INTERACT_COMMITTED_BYTES
+/// Bitmask of all `EventContext.flags` bits permitted inside an `MBI1` `.BlockInteractCommitted` payload.
+pub const BLOCK_INTERACT_COMMITTED_FLAGS_MASK: u32 =
+    1u32 | 2u32 | EV_FLAG_CREATIVE | EV_FLAG_COMMITTED | EV_FLAG_ITEM_META | EV_STATE_META_MASK
+
+/// Encodes a `.BlockInteractCommitted` `EventContext` into a 64-byte little-endian `MBI1` v1 payload.
+/// Normalizes `ev` with `block_interact_committed_event_context` and returns `false` when `dst` is
+/// shorter than `BLOCK_INTERACT_COMMITTED_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn encode_block_interact_committed_event(mut dst: [u8], ev: EventContext) -> bool {
+    if dst.len() < wire.BLOCK_INTERACT_COMMITTED_BYTES {
+        return false
+    }
+    let norm: EventContext = block_interact_committed_event_context(ev)
+    wire.put_u32_le(mut dst, 0u64, wire.BLOCK_INTERACT_COMMITTED_MAGIC)
+    wire.put_u16_le(mut dst, 4u64, wire.BLOCK_INTERACT_COMMITTED_VERSION)
+    dst[6u64] = norm.face
+    dst[7u64] = norm.hand
+    wire.put_u32_le(mut dst, 8u64, norm.flags)
+    wire.put_i32_le(mut dst, 12u64, norm.dim)
+    wire.put_i32_le(mut dst, 16u64, norm.x)
+    wire.put_i32_le(mut dst, 20u64, norm.y)
+    wire.put_i32_le(mut dst, 24u64, norm.z)
+    wire.put_u32_le(mut dst, 28u64, norm.player_id)
+    wire.put_u32_le(mut dst, 32u64, norm.block_state_id)
+    wire.put_u32_le(mut dst, 36u64, norm.meta_id)
+    wire.put_u64_le(mut dst, 40u64, norm.block_hash)
+    wire.put_u64_le(mut dst, 48u64, norm.item_hash)
+    wire.put_u64_le(mut dst, 56u64, 0u64)
+    true
+}
+
+/// Strictly decodes and validates a 64-byte little-endian `MBI1` v1 `.BlockInteractCommitted` payload.
+/// Rejects truncated buffers, wrong magic or version, out-of-range `face` (`> 5`) or `hand` (`> 1`),
+/// unknown flag bits, missing `EV_FLAG_COMMITTED`, mismatched offhand or `EV_FLAG_ITEM_META` bits,
+/// `META_ID_INVALID`, and non-zero reserved trailing bytes.
+@budget(max_heap_allocs: 0)
+pub fn decode_block_interact_committed_event(src: [u8]) -> Option<EventContext> {
+    if src.len() < wire.BLOCK_INTERACT_COMMITTED_BYTES {
+        return .None
+    }
+    if wire.get_u32_le(src, 0u64) != wire.BLOCK_INTERACT_COMMITTED_MAGIC
+        || wire.get_u16_le(src, 4u64) != wire.BLOCK_INTERACT_COMMITTED_VERSION
+    {
+        return .None
+    }
+    let face: u8 = src[6u64]
+    let hand: u8 = src[7u64]
+    if face > 5u8 || hand > 1u8 {
+        return .None
+    }
+    let flags: u32 = wire.get_u32_le(src, 8u64)
+    if (flags & (~BLOCK_INTERACT_COMMITTED_FLAGS_MASK)) != 0u32
+        || (flags & EV_FLAG_COMMITTED) == 0u32
+        || ((flags & 2u32) != 0u32) != (hand == 1u8)
+    {
+        return .None
+    }
+    let meta_id: u32 = wire.get_u32_le(src, 36u64)
+    let has_meta_flag: bool = (flags & EV_FLAG_ITEM_META) != 0u32
+    if meta_id == META_ID_INVALID || has_meta_flag != (meta_id != META_ID_EMPTY) {
+        return .None
+    }
+    if wire.get_u64_le(src, 56u64) != 0u64 {
+        return .None
+    }
+    let x: i32 = wire.get_i32_le(src, 16u64)
+    let y: i32 = wire.get_i32_le(src, 20u64)
+    let z: i32 = wire.get_i32_le(src, 24u64)
+    .Some(EventContext {
+        hook_id: HOOK_ID_BLOCK_INTERACT_COMMITTED
+        face
+        hand
+        flags
+        dim: wire.get_i32_le(src, 12u64)
+        x
+        y
+        z
+        cx: x >> 4i32
+        cz: z >> 4i32
+        player_id: wire.get_u32_le(src, 28u64)
+        block_state_id: wire.get_u32_le(src, 32u64)
+        meta_id
+        damage: 0.0f32
+        block_hash: wire.get_u64_le(src, 40u64)
+        item_hash: wire.get_u64_le(src, 48u64)
+    })
+}
+
+/// Installs a simulated `.BlockInteractCommitted` event on `SimHost`, normalizing `ev` with
+/// `block_interact_committed_event_context`, updating `Core.event_hit()` to `hit`, and clearing
+/// `event_cancelled`. While active, `Core.cancel_event()` is a no-op.
+pub fn sim_raise_block_interact_committed(
+    s: std.sync.Shared<std.sync.Mutex<SimState>>,
+    ev: EventContext,
+    hit: Option<EventHit>,
+) {
+    let next_ev: EventContext = block_interact_committed_event_context(ev)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.current_event = next_ev
+        st.block_ops.event_hit = hit
+        st.event_cancelled = false
+    })
 }
 
 /// Sets or clears the simulated `Core.event_hit()` value.

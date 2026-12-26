@@ -425,13 +425,16 @@ public final class MarrowBlockBases {
             }
         }
         if ((rc & MarrowBlock.INTERACT_CANCEL_MASK) != 0) {
-            if (!level.isClientSide() && player != null) {
-                long gt = level.getGameTime();
-                if (stack != null && !stack.isEmpty()) {
-                    runtime.recordHandledItemUseOn(player.getId(), hand, gt);
-                }
-                if (hand == 0) {
-                    runtime.recordSuppressedOffhandUse(player.getId(), gt);
+            if (!level.isClientSide()) {
+                Mc264Adapter.noteBlockInteractCancelled();
+                if (player != null) {
+                    long gt = level.getGameTime();
+                    if (stack != null && !stack.isEmpty()) {
+                        runtime.recordHandledItemUseOn(player.getId(), hand, gt);
+                    }
+                    if (hand == 0) {
+                        runtime.recordSuppressedOffhandUse(player.getId(), gt);
+                    }
                 }
             }
             return true;

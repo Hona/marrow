@@ -126,6 +126,7 @@ public final class HostCoreRuntimeTest {
             testIssue954BlockPlaceCancelRollbackAndDedup(tmp);
             testIssue981CursorStateWordAndWindowFocus(tmp);
             testIssue1059BlockAnimParticleCfgGating(tmp);
+            testIssue1091BlockInteractCommittedDispatch(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -17434,6 +17435,146 @@ public final class HostCoreRuntimeTest {
             checkEq(0, sCalls.get(), "i1059: dedicated server never calls get_bool");
         } finally {
             sRt.shutdown();
+        }
+    }
+
+    private static void testIssue1091BlockInteractCommittedDispatch(Path tmp) throws Exception {
+        checkEq(19, HostCoreRuntime.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED, "i1091: ext hook id 19");
+        checkEq(0x3149_424D, HostCoreRuntime.BLOCK_INTERACT_COMMITTED_MAGIC, "i1091: MBI1 magic");
+        checkEq(1, HostCoreRuntime.BLOCK_INTERACT_COMMITTED_VERSION, "i1091: MBI1 version");
+        checkEq(64, HostCoreRuntime.BLOCK_INTERACT_COMMITTED_BYTES, "i1091: MBI1 bytes");
+        checkEq(HostCoreRuntime.COMPILED_ABI_SCHEMA_HASH, HostAbi.ABI_SCHEMA_HASH, "i1091: ABI_SCHEMA_HASH unchanged");
+        final long wantWord = HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED;
+
+        MockBackend be = new MockBackend();
+        // Integrated-server mode (dedicatedServer = false) verifies HF_DIMENSION_ID save/restore too.
+        HostCoreRuntime rt = new HostCoreRuntime(
+            be, Files.createDirectories(tmp.resolve("i1091-rt")), HostAbi.MC_26_4_1, true, false, false
+        );
+        try {
+            check(rt.init(0L), "i1091: init");
+            OffHeapRegion frame = rt.hostFrame();
+            rt.initChunkIngestRing(65536L);
+            AtomicInteger flushCount = new AtomicInteger();
+            AtomicInteger lastFlushKind = new AtomicInteger();
+            AtomicInteger lastFlushDim = new AtomicInteger();
+            long[] lastFlushPos = new long[1];
+            rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                flushCount.incrementAndGet();
+                lastFlushKind.set(kind);
+                lastFlushDim.set(dim);
+                lastFlushPos[0] = pos64;
+            });
+            rt.setHeldItemHashResolver(obj -> "stick".equals(obj) ? 0xAABB_CCDD_1122_3344L : 0L);
+            rt.setHeldStackMetaResolver(obj -> "stick".equals(obj) ? 91 : 0);
+
+            // 1. Unsubscribed: zero dispatch, zero mirror flush.
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+            int before = be.dispatchedHooks.size();
+            rt.dispatchBlockInteractCommitted(42L, -1, -17, 63, 33, 3, 1, true,
+                WorldEventGate.EV_FLAG_CREATIVE, 12, 0x0ABC, 0x1122L, "stick");
+            checkEq(before, be.dispatchedHooks.size(), "i1091: unsubscribed skips dispatch");
+            checkEq(0, flushCount.get(), "i1091: unsubscribed skips mirror flush");
+
+            // 2. Subscribed: flushes mirror before dispatch, writes exact 64-byte MBI1,
+            //    stages EventHit, strips stray flags, ignores OUT_CANCEL_*, and restores frame.
+            be.hooksMask = HostCoreRuntime.EXT_HOOK_ACTIVE_BIT | HostAbi.HOOK_TERRAIN_DRAW;
+            frame.putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, be.hooksMask);
+            frame.putInt(HostCoreRuntime.HF_ACTIVE_CAPS_MASK, (int) HostAbi.CAP_WORLD_READ);
+            rt.syncHooksMask();
+
+            check(rt.hookMayDrainChunkIngest(wantWord), "i1091: committed hook drains ingest with terrain draw");
+            check(!rt.hookMayDrainChunkIngest(HostCoreRuntime.EXT_HOOK_DISPATCH_TAG | HostCoreRuntime.EXT_HOOK_ID_PLAYER_DEATH),
+                "i1091: other ext hooks stay gated with terrain draw");
+
+            long base = HostAbi.HF_COMBAT_LOOT_MAILBOX;
+            for (int i = 0; i < 8; i++) {
+                frame.putLong(base + i * 8L, 0x5500_0000_0000_0000L | i);
+            }
+            frame.putInt(HostAbi.HF_DIMENSION_ID, 1);
+
+            AtomicInteger seen = new AtomicInteger();
+            AtomicInteger flushAtDispatch = new AtomicInteger();
+            int[] gotInts = new int[11];
+            long[] gotLongs = new long[3];
+            be.onDispatchHook = (fa, hb) -> {
+                if (hb == wantWord) {
+                    seen.incrementAndGet();
+                    flushAtDispatch.set(flushCount.get());
+                    gotInts[0] = frame.getInt(base);
+                    gotInts[1] = frame.getShort(base + 4L) & 0xFFFF;
+                    gotInts[2] = frame.getByte(base + 6L) & 0xFF;
+                    gotInts[3] = frame.getByte(base + 7L) & 0xFF;
+                    gotInts[4] = frame.getInt(base + 8L);
+                    gotInts[5] = frame.getInt(base + 12L);
+                    gotInts[6] = frame.getInt(base + 16L);
+                    gotInts[7] = frame.getInt(base + 20L);
+                    gotInts[8] = frame.getInt(base + 24L);
+                    gotInts[9] = frame.getInt(base + 28L);
+                    gotInts[10] = frame.getInt(base + 32L);
+                    gotLongs[0] = frame.getInt(base + 36L) & 0xFFFF_FFFFL;
+                    gotLongs[1] = frame.getLong(base + 40L);
+                    gotLongs[2] = frame.getLong(base + 48L);
+                    checkEq(0L, frame.getLong(base + 56L), "i1091: reserved tail zero");
+                    checkEq(gotInts[5], frame.getInt(HostAbi.HF_DIMENSION_ID), "i1091: HF_DIMENSION_ID set during dispatch");
+                    // Re-entrant call during native dispatch must be skipped without looping.
+                    rt.dispatchBlockInteractCommitted(42L, 0, 1, 2, 3, 0, 0, false, 0, 0, 0, 0L, null);
+                    return HostAbi.OUT_CANCEL_EVENT | HostAbi.OUT_CANCEL_INTERACT;
+                }
+                return 0L;
+            };
+
+            HostCoreRuntime.EventHitSnapshot prevHit = rt.pushEventHit(0.25f, 0.5f, 0.75f, true);
+            try {
+                rt.dispatchBlockInteractCommitted(
+                    (7L << 32) | 42L, -1, -17, 63, 33, 9, 3, true,
+                    WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_CAN_HARVEST | 0xFF00_0000,
+                    12, 0xFABC, 0x0123_4567_89AB_CDEFL, "stick"
+                );
+            } finally {
+                rt.popEventHit(prevHit);
+            }
+
+            checkEq(1, seen.get(), "i1091: dispatched once (re-entry skipped)");
+            checkEq(1, flushAtDispatch.get(), "i1091: mirror flushed before dispatch");
+            checkEq(HostAbi.EV_BLOCK_INTERACT, lastFlushKind.get(), "i1091: flush kind");
+            checkEq(-1, lastFlushDim.get(), "i1091: flush dim");
+            checkEq(WorldEventGate.packBlockPos(-17, 63, 33), lastFlushPos[0], "i1091: flush pos64");
+            checkEq(HostCoreRuntime.BLOCK_INTERACT_COMMITTED_MAGIC, gotInts[0], "i1091: magic");
+            checkEq(1, gotInts[1], "i1091: version");
+            checkEq(0, gotInts[2], "i1091: out-of-range face clamped to 0");
+            checkEq(1, gotInts[3], "i1091: hand masked to 1");
+            int wantFlags = WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND
+                | WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED
+                | (1 << 4) | (0x0ABC << 8);
+            checkEq(wantFlags, gotInts[4], "i1091: flags packed and stray bits stripped");
+            checkEq(-1, gotInts[5], "i1091: dim");
+            checkEq(-17, gotInts[6], "i1091: x");
+            checkEq(63, gotInts[7], "i1091: y");
+            checkEq(33, gotInts[8], "i1091: z");
+            checkEq(42, gotInts[9], "i1091: player_id low 32");
+            checkEq(12, gotInts[10], "i1091: wireDefId");
+            checkEq(91L, gotLongs[0], "i1091: meta_id");
+            checkEq(0x0123_4567_89AB_CDEFL, gotLongs[1], "i1091: block_hash");
+            checkEq(0xAABB_CCDD_1122_3344L, gotLongs[2], "i1091: item_hash");
+
+            for (int i = 0; i < 8; i++) {
+                checkEq(0x5500_0000_0000_0000L | i, frame.getLong(base + i * 8L), "i1091: mailbox restored word " + i);
+            }
+            checkEq(1, frame.getInt(HostAbi.HF_DIMENSION_ID), "i1091: HF_DIMENSION_ID restored");
+
+            // 3. Flusher exception is logged and does not suppress dispatch.
+            rt.setBlockEventMirrorFlusher((kind, dim, pos64) -> {
+                throw new IllegalStateException("flush-boom");
+            });
+            rt.dispatchBlockInteractCommitted(42L, 0, 1, 64, 2, 2, 0, false, 0, -5, 0, 0x99L, null);
+            checkEq(2, seen.get(), "i1091: dispatch runs after flusher throws");
+            checkEq(0, gotInts[10], "i1091: negative wireDefId clamped to 0");
+            checkEq(WorldEventGate.EV_FLAG_COMMITTED, gotInts[4], "i1091: bare flags keep only EV_FLAG_COMMITTED");
+            checkEq(1L, countDiagCode(rt, "BLOCK_EVENT_MIRROR_FLUSH_FAIL"), "i1091: flusher failure logged");
+        } finally {
+            rt.shutdown();
         }
     }
 

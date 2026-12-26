@@ -155,3 +155,152 @@ test "sim_raise_entity_event_hurt_death_removed_loaded" {
     }
     std.sync.Shared.release_mutex<SimState>(move sim)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn bic_codec_zero_alloc_probe(ev: EventContext) -> bool {
+    let buf: [u8; 64] = [0u8; 64]
+    if !encode_block_interact_committed_event(mut buf, ev) {
+        return false
+    }
+    let .Some(dec) = decode_block_interact_committed_event(buf) else {
+        return false
+    }
+    dec == block_interact_committed_event_context(ev)
+}
+
+test "block_interact_committed_mbi1_codec_and_sim_host_parity" {
+    assert HOOK_ID_BLOCK_INTERACT_COMMITTED == wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED.to_u16()
+    assert HOOK_ID_BLOCK_INTERACT_COMMITTED == 1019u16
+    assert BLOCK_INTERACT_COMMITTED_BYTES == 64u64
+    assert BLOCK_INTERACT_COMMITTED_FLAGS_MASK == (1u32 | 2u32 | EV_FLAG_CREATIVE | EV_FLAG_COMMITTED | EV_FLAG_ITEM_META | EV_STATE_META_MASK)
+
+    // 1. Normalization strips stray flags, clamps face/hand, syncs offhand + item meta, sets EV_FLAG_COMMITTED.
+    let raw_ev: EventContext = EventContext {
+        hook_id: 22u16
+        face: 9u8
+        hand: 3u8
+        flags: 1u32 | EV_FLAG_CREATIVE | EV_FLAG_CAN_HARVEST | EV_FLAG_ENTITY_INTERACT | (0x0ABCu32 << EV_STATE_META_SHIFT) | (1u32 << 28u32)
+        dim: -1i32
+        x: -17i32
+        y: 63i32
+        z: 33i32
+        cx: 999i32
+        cz: -999i32
+        player_id: 42u32
+        block_state_id: 12u32
+        meta_id: 55u32
+        damage: 7.5f32
+        block_hash: 0x0123_4567_89AB_CDEFu64
+        item_hash: 0xFEDC_BA98_7654_3210u64
+    }
+    let norm: EventContext = block_interact_committed_event_context(raw_ev)
+    assert norm.hook_id == HOOK_ID_BLOCK_INTERACT_COMMITTED
+    assert norm.face == 0u8 && norm.hand == 1u8
+    assert norm.flags == (1u32 | 2u32 | EV_FLAG_CREATIVE | EV_FLAG_COMMITTED | EV_FLAG_ITEM_META | (0x0ABCu32 << EV_STATE_META_SHIFT))
+    assert event_state_meta(norm) == 0x0ABCu32
+    assert event_item_meta_id(norm) == 55u32
+    assert norm.cx == -2i32 && norm.cz == 2i32
+    assert norm.damage.to_bits() == 0.0f32.to_bits()
+
+    // META_ID_INVALID normalizes to META_ID_EMPTY and clears EV_FLAG_ITEM_META.
+    let bad_meta_ev: EventContext = EventContext { meta_id: META_ID_INVALID, flags: EV_FLAG_ITEM_META, hand: 0u8, face: 5u8, ..raw_ev }
+    let norm_no_meta: EventContext = block_interact_committed_event_context(bad_meta_ev)
+    assert norm_no_meta.face == 5u8 && norm_no_meta.hand == 0u8
+    assert norm_no_meta.meta_id == META_ID_EMPTY
+    assert (norm_no_meta.flags & (EV_FLAG_ITEM_META | 2u32)) == 0u32
+    assert (norm_no_meta.flags & EV_FLAG_COMMITTED) != 0u32
+
+    // 2. Zero-alloc encode/decode round-trip across faces, hands, and flag combinations.
+    assert bic_codec_zero_alloc_probe(raw_ev)
+    assert bic_codec_zero_alloc_probe(bad_meta_ev)
+    for f in 0u8..=5u8 {
+        for h in 0u8..=1u8 {
+            let case_ev: EventContext = EventContext {
+                face: f,
+                hand: h,
+                meta_id: if (f & 1u8) == 0u8 { 0u32 } else { 100u32 + f.to_u32() },
+                x: (f.to_i32() - 3i32) * 17i32,
+                y: -64i32 + f.to_i32() * 60i32,
+                z: (h.to_i32() - 1i32) * 31i32,
+                ..raw_ev
+            }
+            assert bic_codec_zero_alloc_probe(case_ev)
+        }
+    }
+
+    // 3. Fail-closed rejection of every malformed MBI1 field.
+    let buf: [u8; 64] = [0u8; 64]
+    assert !encode_block_interact_committed_event(mut buf[0u64..63u64], norm)
+    assert encode_block_interact_committed_event(mut buf, norm)
+    assert decode_block_interact_committed_event(buf[0u64..63u64]) is .None
+    assert decode_block_interact_committed_event(buf) == .Some(norm)
+
+    let b_magic: [u8; 64] = buf
+    b_magic[0u64] = 0u8
+    assert decode_block_interact_committed_event(b_magic) is .None
+
+    let b_ver: [u8; 64] = buf
+    wire.put_u16_le(mut b_ver, 4u64, 2u16)
+    assert decode_block_interact_committed_event(b_ver) is .None
+
+    let b_face: [u8; 64] = buf
+    b_face[6u64] = 6u8
+    assert decode_block_interact_committed_event(b_face) is .None
+
+    let b_hand: [u8; 64] = buf
+    b_hand[7u64] = 2u8
+    assert decode_block_interact_committed_event(b_hand) is .None
+
+    let b_off_mismatch: [u8; 64] = buf
+    b_off_mismatch[7u64] = 0u8
+    assert decode_block_interact_committed_event(b_off_mismatch) is .None
+
+    let b_no_commit: [u8; 64] = buf
+    wire.put_u32_le(mut b_no_commit, 8u64, norm.flags & (~EV_FLAG_COMMITTED))
+    assert decode_block_interact_committed_event(b_no_commit) is .None
+
+    let b_stray: [u8; 64] = buf
+    wire.put_u32_le(mut b_stray, 8u64, norm.flags | EV_FLAG_CAN_HARVEST)
+    assert decode_block_interact_committed_event(b_stray) is .None
+
+    let b_meta_zero: [u8; 64] = buf
+    wire.put_u32_le(mut b_meta_zero, 36u64, 0u32)
+    assert decode_block_interact_committed_event(b_meta_zero) is .None
+
+    let b_meta_inv: [u8; 64] = buf
+    wire.put_u32_le(mut b_meta_inv, 36u64, META_ID_INVALID)
+    assert decode_block_interact_committed_event(b_meta_inv) is .None
+
+    let b_meta_unflagged: [u8; 64] = buf
+    wire.put_u32_le(mut b_meta_unflagged, 8u64, norm.flags & (~EV_FLAG_ITEM_META))
+    assert decode_block_interact_committed_event(b_meta_unflagged) is .None
+
+    let b_rsv: [u8; 64] = buf
+    wire.put_u64_le(mut b_rsv, 56u64, 1u64)
+    assert decode_block_interact_committed_event(b_rsv) is .None
+
+    // 4. SimHost parity: sim_raise_block_interact_committed sets context + hit, clears cancel,
+    //    and makes Core.cancel_event() a no-op (while HOOK_BLOCK_INTERACT still cancels).
+    let sim = std.sync.Shared.new_mutex<SimState>(SimState.new())
+    let hit: EventHit = EventHit { hit_x: 0.25f32, hit_y: 0.75f32, hit_z: 0.5f32, inside: 0u8, valid: 1u8, pad: 0u16 }
+    sim_set_event_cancelled(sim, true)
+    sim_raise_block_interact_committed(sim, raw_ev, .Some(hit))
+    assert !sim_event_cancelled(sim)
+    provide { SimHost(sim) } {
+        assert Core.event_context() == norm
+        assert Core.event_hit() == .Some(hit)
+        let be: BlockEvent = current_block_event()
+        assert be.dim == -1i32 && be.x == -17i32 && be.y == 63i32 && be.z == 33i32 && be.sneaking
+        assert (be.flags & EV_FLAG_COMMITTED) != 0u32
+        Core.cancel_event()
+    }
+    assert !sim_event_cancelled(sim)
+
+    // Pre-hook HOOK_BLOCK_INTERACT (22) remains cancellable.
+    sim_set_event_context(sim, EventContext { hook_id: 22u16, ..event_context_empty() })
+    provide { SimHost(sim) } {
+        Core.cancel_event()
+    }
+    assert sim_event_cancelled(sim)
+    std.sync.Shared.release_mutex<SimState>(move sim)
+}

@@ -281,7 +281,7 @@ pub struct EventContext {
     /// Interaction hand ordinal (`0` main hand, `1` offhand).
     pub hand: u8
     /// Interaction or event flags (bit `0` sneaking, bit `1` offhand). On block events, also carries
-    /// `EV_FLAG_CREATIVE`, `EV_FLAG_COMMITTED` (break only), `EV_FLAG_ITEM_META`, `EV_FLAG_CAN_HARVEST`
+    /// `EV_FLAG_CREATIVE`, `EV_FLAG_COMMITTED` (break and `.BlockInteractCommitted`), `EV_FLAG_ITEM_META`, `EV_FLAG_CAN_HARVEST`
     /// (break only), and the 12-bit block `state_meta` in bits `8..=19` (`event_state_meta`). In
     /// `on_command_exec` the permission level of the sender (`0..=4`), see `CommandEvent.perm_level`.
     /// In `on_entity_event`, bits `24..27` carry `ENTITY_EVENT_*`.
@@ -301,7 +301,7 @@ pub struct EventContext {
     /// Acting player entity identifier (lower 32 bits, or `0` when absent).
     pub player_id: u32
     /// Target block state or wire definition identifier (`0` when absent). On block events
-    /// (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`),
+    /// (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `.BlockInteractCommitted`, `HOOK_BLOCK_ATTACK`),
     /// mod-registered blocks carry their 1-based wire definition ID (`def_id + 1`), not a global
     /// `BlockState` ID, with the 12-bit `state_meta` in `flags` bits `8..=19` (`event_state_meta`).
     /// Vanilla `HOOK_BLOCK_PLACE` carries the global `BlockState` ID; the other vanilla block
@@ -322,13 +322,14 @@ pub struct EventContext {
 }
 
 /// `EventContext.flags` bit 2: the acting player is in Creative mode (set on `HOOK_BLOCK_PLACE`,
-/// `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, and `HOOK_ITEM_ACTION`).
+/// `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `.BlockInteractCommitted`, `HOOK_BLOCK_ATTACK`, and `HOOK_ITEM_ACTION`).
 pub const EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
-/// `EventContext.flags` bit 3 on `HOOK_BLOCK_BREAK`: the block removal is already committed and
-/// cannot be cancelled (for example `/setblock air` or passive removal callbacks).
+/// `EventContext.flags` bit 3 on `HOOK_BLOCK_BREAK` and `.BlockInteractCommitted`: the block
+/// removal or accepted block click is already committed and cannot be cancelled (for example
+/// `/setblock air`, passive removal callbacks, or `on_block_interact_committed`).
 pub const EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
 /// `EventContext.flags` bit 4 on block events (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`,
-/// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`): `EventContext.meta_id` holds a valid non-zero
+/// `HOOK_BLOCK_INTERACT`, `.BlockInteractCommitted`, `HOOK_BLOCK_ATTACK`): `EventContext.meta_id` holds a valid non-zero
 /// 32-bit interned item component handle for the held stack.
 pub const EV_FLAG_ITEM_META: u32 = 1u32 << 4u32
 /// `EventContext.flags` bit 5: active `HOOK_ITEM_ACTION` was triggered by a player using (right-clicking)
@@ -354,7 +355,7 @@ pub fn event_item_meta_id(ev: EventContext) -> u32 {
 }
 
 /// Returns the 12-bit block `state_meta` (`0..=0x0FFF`) packed into `ev.flags` bits `8..=19`
-/// on block events (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`).
+/// on block events (`HOOK_BLOCK_PLACE`, `HOOK_BLOCK_BREAK`, `HOOK_BLOCK_INTERACT`, `.BlockInteractCommitted`, `HOOK_BLOCK_ATTACK`).
 @budget(max_heap_allocs: 0)
 pub fn event_state_meta(ev: EventContext) -> u32 {
     (ev.flags & EV_STATE_META_MASK) >> EV_STATE_META_SHIFT
@@ -438,6 +439,12 @@ pub fn event_target_entity(ev: EventContext) -> ai.EntityId {
 
 /// Extended hook identifier of `.EntityEvent` (`wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_ENTITY_EVENT`) stored in `EventContext.hook_id`.
 pub const HOOK_ID_ENTITY_EVENT: u16 = 1003u16
+/// Extended hook identifier of `.BlockInteractCommitted` (`wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED`) stored in `EventContext.hook_id`.
+/// Fires on the server only after every `.BlockInteract` pre-hook allowed the click and the block's
+/// `useItemOn` or `useWithoutItem` returned a result with `consumesAction() == true`.
+/// `EV_FLAG_COMMITTED` is always set, the server chunk mirror is flushed beforehand so
+/// `WorldRead.get_block` reads the post-click state, and `Core.cancel_event()` is a no-op.
+pub const HOOK_ID_BLOCK_INTERACT_COMMITTED: u16 = 1019u16
 /// Bit shift of the 4-bit `ENTITY_EVENT_*` kind inside `EventContext.flags` (bits `24..27`).
 pub const ENTITY_EVENT_KIND_SHIFT: u32 = 24u32
 /// Bitmask covering the 4-bit `ENTITY_EVENT_*` kind inside `EventContext.flags` (bits `24..27`).
@@ -539,6 +546,43 @@ pub fn entity_event_context(
         damage: 0.0f32
         block_hash: entity.bits
         item_hash: 0u64
+    }
+}
+
+/// Builds a normalized `.BlockInteractCommitted` `EventContext` from a block-interaction snapshot.
+/// Sets `hook_id` to `HOOK_ID_BLOCK_INTERACT_COMMITTED` and `EV_FLAG_COMMITTED` in `flags`, clamps
+/// `face` to `0..=5` (`0` when out of range) and `hand` to `0..=1`, syncs bit `1` (offhand) with
+/// `hand` and `EV_FLAG_ITEM_META` with a valid non-zero `meta_id`, preserves sneaking,
+/// `EV_FLAG_CREATIVE`, and 12-bit `state_meta` (`EV_STATE_META_MASK`), derives `cx`/`cz` from
+/// `x`/`z`, and zeroes `damage`.
+@budget(max_heap_allocs: 0)
+pub fn block_interact_committed_event_context(ev: EventContext) -> EventContext {
+    let face: u8 = if ev.face <= 5u8 { ev.face } else { 0u8 }
+    let hand: u8 = ev.hand & 1u8
+    let has_meta: bool = ev.meta_id != META_ID_EMPTY && ev.meta_id != META_ID_INVALID
+    let meta_id: u32 = if has_meta { ev.meta_id } else { META_ID_EMPTY }
+    let kept: u32 = ev.flags & (1u32 | EV_FLAG_CREATIVE | EV_STATE_META_MASK)
+    let flags: u32 = kept
+        | (hand.to_u32() << 1u32)
+        | EV_FLAG_COMMITTED
+        | (if has_meta { EV_FLAG_ITEM_META } else { 0u32 })
+    EventContext {
+        hook_id: HOOK_ID_BLOCK_INTERACT_COMMITTED
+        face
+        hand
+        flags
+        dim: ev.dim
+        x: ev.x
+        y: ev.y
+        z: ev.z
+        cx: ev.x >> 4i32
+        cz: ev.z >> 4i32
+        player_id: ev.player_id
+        block_state_id: ev.block_state_id
+        meta_id
+        damage: 0.0f32
+        block_hash: ev.block_hash
+        item_hash: ev.item_hash
     }
 }
 
@@ -736,6 +780,7 @@ pub shareable service Core {
     /// Returns the active command text for `HOOK_COMMAND_EXEC` or `HOOK_CLIENT_COMMAND` (without a leading `/`), or `""` outside both hooks.
     fn command_text() -> str
     /// Marks the currently executing vetoable hook event as cancelled (`wire.OUT_CANCEL_EVENT`).
+    /// No-op inside `.BlockInteractCommitted` (`on_block_interact_committed`), because the click has already been accepted.
     fn cancel_event()
     /// Returns the active `HOOK_COMBAT_DAMAGE` or `.EntityEvent` (`ENTITY_EVENT_HURT` / `ENTITY_EVENT_DEATH`) mailbox snapshot, or a zeroed `CombatEventInfo` otherwise.
     fn combat_info() -> CombatEventInfo
@@ -767,7 +812,7 @@ pub shareable service Core {
     /// remote clients, and on mods without `terrain_preview: true`.
     fn terrain_preview_config(flags: u32, replace_dims: [i32], cfg: [u8]) -> bool
     /// Returns exact block-local fractional hit coordinates (`[0.0, 1.0]`) for the active
-    /// `HOOK_BLOCK_INTERACT`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`, or `.None`.
+    /// `HOOK_BLOCK_INTERACT`, `.BlockInteractCommitted`, `HOOK_BLOCK_ATTACK`, or block-targeted `HOOK_ITEM_ACTION`, or `.None`.
     fn event_hit() -> Option<EventHit>
     /// Returns `true` when an active, enabled, non-quarantined mod slot provides `service_hash`
     /// (`marrow.service_hash("<provides-token>")`) with `has_services: true`.

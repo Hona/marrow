@@ -353,3 +353,316 @@ test "rt_entity_event_ext_hook_dispatch_validation_and_quarantine" {
         assert h4.info == marrow.combat_event_info_empty()
     }
 }
+
+@derive(Copy)
+priv struct BicSeen {
+    pub slot: u32
+    pub op: u64
+    pub a1: u64
+    pub ev: marrow.EventContext
+    pub hit: Option<marrow.EventHit>
+    pub block_at_pos: u32
+    pub is_server_hook: bool
+    pub has_ui_cap: bool
+}
+
+priv struct BicDynState {
+    pub pre_slot: u32
+    pub bic_slot_a: u32
+    pub bic_slot_b: u32
+    pub call_cancel: bool
+    pub raw_cancel_rc: bool
+    pub trap_slot: u32
+    pub seen: Vec<BicSeen>
+}
+
+priv layer BicDyn(sh: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        let st0: BicDynState = std.hot.box_take<BicDynState>(sh)
+        let pre_slot: u32 = st0.pre_slot
+        let bic_a: u32 = st0.bic_slot_a
+        let bic_b: u32 = st0.bic_slot_b
+        let do_cancel: bool = st0.call_cancel
+        let raw_rc: bool = st0.raw_cancel_rc
+        let trap_slot: u32 = st0.trap_slot
+        std.hot.box_put<BicDynState>(sh, move st0)
+
+        if op == wire.BMOD_OP_ABI_VER {
+            let is_bic_slot: bool = slot == bic_a || slot == bic_b
+            if a0 == 4u64 {
+                return (wire.BMOD_SLOT_FEAT_TAG | (if is_bic_slot { wire.BMOD_SLOT_FEAT_EXT_HOOKS } else { 0u64 })).to_i64()
+            }
+            if a0 == 5u64 {
+                let m: u64 = if is_bic_slot { wire.EXT_HOOK_BLOCK_INTERACT_COMMITTED } else { 0u64 }
+                return (wire.BMOD_EXT_HOOKS_TAG | m).to_i64()
+            }
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op != wire.BMOD_OP_EXT_HOOK && op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        if slot == trap_slot {
+            mock_write_trap(mut trap_out, "boom in on_block_interact_committed")
+            return -1i64
+        }
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+        let in_s: u64 = RtC.mrt_alloc_zero(32u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(128u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+        let (ev, hit, blk): (marrow.EventContext, Option<marrow.EventHit>, u32) = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.BmodCoreLayer(vctx), marrow.BmodWorldReadLayer(vctx) } {
+                let e: marrow.EventContext = marrow.Core.event_context()
+                let h: Option<marrow.EventHit> = marrow.Core.event_hit()
+                let b_id: u32 = marrow.WorldRead.get_block(e.dim, e.x, e.y, e.z)
+                if do_cancel && slot == bic_a {
+                    marrow.Core.cancel_event()
+                }
+                (e, h, b_id)
+            }
+        }
+        let has_ui: bool = (RtC.mrt_slot_caps_get(slot) & abi_vtable.SVC_BIT_UI) != 0u64
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let is_srv: bool = b.is_server_hook
+        rt_slot_put<HostBridge>(bh, move b)
+
+        let _ = pre_slot
+        let st1: BicDynState = std.hot.box_take<BicDynState>(sh)
+        st1.seen.push(BicSeen {
+            slot,
+            op,
+            a1,
+            ev,
+            hit,
+            block_at_pos: blk,
+            is_server_hook: is_srv,
+            has_ui_cap: has_ui,
+        })
+        std.hot.box_put<BicDynState>(sh, move st1)
+        if raw_rc && slot == bic_a {
+            return (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT).to_i64()
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) -> str { "" }
+}
+
+test "rt_block_interact_committed_dispatch_hit_ingest_cancel_noop_and_quarantine" {
+    assert marrow.HOOK_ID_BLOCK_INTERACT_COMMITTED == wire.EXT_HOOK_EVENT_ID_BASE + wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED.to_u16()
+    assert wire.ABI_SCHEMA_HASH == wire.compute_abi_schema_hash(wire.canonical_abi_schema())
+
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let cap: u64 = 131_072u64
+        let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+        let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+        let se: u64 = test_glue_alloc_dual_ring(4096u64)
+        let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+        let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+        let hit_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(ring_addr)
+        defer RtC.mrt_free(ce)
+        defer RtC.mrt_free(se)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(sc)
+        defer RtC.mrt_free(dg)
+        defer RtC.mrt_free(hit_addr)
+        defer RtC.mrt_free(f_addr)
+        raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_4_1, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_SERVER)
+        raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+        raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+        raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+        raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+        raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+        raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let pre_slot: u32 = BUILTIN_MOD_COUNT
+        let bic_a: u32 = BUILTIN_MOD_COUNT + 1u32
+        let bic_b: u32 = BUILTIN_MOD_COUNT + 2u32
+        let sh: u64 = std.hot.box_new<BicDynState>(BicDynState {
+            pre_slot,
+            bic_slot_a: bic_a,
+            bic_slot_b: bic_b,
+            call_cancel: true,
+            raw_cancel_rc: true,
+            trap_slot: 0xFFFF_FFFFu32,
+            seen: Vec.new<BicSeen>(),
+        })
+
+        // 0. Load-time validation requires .WorldRead for .BlockInteractCommitted.
+        let ok_sib: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "couplings", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: 0u64 },
+        ]
+        let bad_sib: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "couplings", caps_mask: manifest.CAP_WORLD_WRITE, hooks_mask: 0u64 },
+        ]
+        provide { BicDyn(sh) } {
+            assert validate_slot_run_ext_hook_caps(bic_a, 1u32, ok_sib, abi_vtable.SVC_ALL_MASK) is .Ok
+            assert validate_slot_run_ext_hook_caps(bic_a, 1u32, bad_sib, abi_vtable.SVC_ALL_MASK) is .Err
+            assert validate_slot_run_ext_hook_caps(bic_a, 1u32, [], abi_vtable.SVC_BIT_CORE) is .Err
+            assert validate_slot_run_ext_hook_caps(bic_a, 1u32, [], manifest.caps_to_svc_mask(manifest.CAP_WORLD_READ)) is .Ok
+        }
+
+        // 1. Unsubscribed dispatch returns 0 cleanly without invoking any mod.
+        let dispatch_word: u64 = wire.EXT_HOOK_DISPATCH_TAG | wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED.to_u64()
+        provide { BicDyn(sh) } {
+            assert rt_dispatch_inner(f_addr, dispatch_word) == 0u32
+        }
+
+        // 2. Mount one .BlockInteract-only mod and two .BlockInteractCommitted mods.
+        RtC.mrt_slot_caps_set(pre_slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(bic_a, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(bic_b, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(pre_slot, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(bic_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(bic_b, 0u64, 0u32)
+
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let c0: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        let b0: HostBridge = rt_slot_take<HostBridge>(bh)
+        ensure_mod_meta_len(mut c0, mut b0, (bic_b + 1u32).to_u64())
+        c0.mod_count = bic_b + 1u32
+        test_mount_module(mut c0, pre_slot, wire.HOOK_BLOCK_INTERACT)
+        test_mount_module(mut c0, bic_a, 0u64)
+        test_mount_module(mut c0, bic_b, 0u64)
+        let sib_b: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "observer", caps_mask: manifest.CAP_WORLD_READ, hooks_mask: 0u64 },
+        ]
+        provide { BicDyn(sh) } {
+            apply_slot_run_job_features(mut c0.loader, bic_a, 1u32, bic_a, ok_sib)
+            apply_slot_run_job_features(mut c0.loader, bic_b, 1u32, bic_b, sib_b)
+        }
+        loader_refresh_hooks(mut c0.loader)
+        c0.agent.mod_enabled[pre_slot.to_u64()] = true
+        c0.agent.mod_enabled[bic_a.to_u64()] = true
+        c0.agent.mod_enabled[bic_b.to_u64()] = true
+        sync_mod_tables(mut c0, mut b0)
+        // Enable HOOK_VESSEL_TERRAIN_DRAW to prove synchronous ChunkIngestRing drain still runs.
+        c0.active_hooks_mask = compute_active_hooks(c0, b0.mods) | wire.HOOK_VESSEL_TERRAIN_DRAW
+        c0.active_caps_mask = wire.ABI_CAP_WORLD_READ
+        write_active_masks(f_addr, c0.active_hooks_mask, c0.active_caps_mask)
+        assert c0.loader.active_ext_hooks_mask == wire.EXT_HOOK_BLOCK_INTERACT_COMMITTED
+        assert (c0.active_hooks_mask & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+        assert world_mirror.load_section_empty(mut c0.world_mirror.chunks, -1i32, -1i32, 4i32, -1i32, 0u8)
+        b0.event_hit_mailbox_addr = hit_addr
+        rt_slot_put<HostBridge>(bh, move b0)
+        rt_slot_put<RuntimeCore>(ch, move c0)
+
+        // Seed stale frame fields that must NOT leak into MBI1 decoding.
+        raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 999u64)
+        raw_write_u64(f_addr + wire.HF_HELD_ITEM_HASH, 0xDEAD_BEEFu64)
+        ee_write_i32(f_addr + wire.HF_CLICKED_FACE, 5i32)
+        raw_write_u32(f_addr + wire.HF_INTERACT_FLAGS, 0xFFu32)
+
+        // Stage a post-click block state (70_123) at (-14, 64, -2) -> section (-1, 4, -1), local (2, 0, 14).
+        let rec: Vec<u8> = i948_build_single_voxel_u32_rec(-1i32, -1i32, 4i32, -1i32, 2u32, 0u32, 14u32, 70_123u32, 21u32)
+        assert test_push_ingest_rec(ring_addr, rec.view_of())
+
+        // Stage EventHit and MBI1 mailbox.
+        let want_hit: marrow.EventHit = marrow.EventHit { hit_x: 0.25f32, hit_y: 0.5f32, hit_z: 0.75f32, inside: 1u8, valid: 1u8, pad: 0u16 }
+        let hit_raw: [u8; 16] = [0u8; 16]
+        assert marrow.encode_event_hit(mut hit_raw, want_hit)
+        sys.SysC.msys_mem_write(hit_addr, hit_raw)
+
+        let want_ev: marrow.EventContext = marrow.block_interact_committed_event_context(marrow.EventContext {
+            face: 3u8,
+            hand: 1u8,
+            flags: 1u32 | marrow.EV_FLAG_CREATIVE | (0x0ABu32 << marrow.EV_STATE_META_SHIFT),
+            dim: -1i32,
+            x: -14i32,
+            y: 64i32,
+            z: -2i32,
+            player_id: 42u32,
+            block_state_id: 12u32,
+            meta_id: 77u32,
+            block_hash: 0x1122_3344_5566_7788u64,
+            item_hash: 0x8877_6655_4433_2211u64,
+            ..marrow.event_context_empty()
+        })
+        let mbi: [u8; 64] = [0u8; 64]
+        assert marrow.encode_block_interact_committed_event(mut mbi, want_ev)
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, mbi)
+
+        provide { BicDyn(sh) } {
+            let rc: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            // Both Core.cancel_event() and raw OUT_CANCEL_* return bits are stripped.
+            assert (rc & (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT)) == 0u32
+        }
+
+        // EventContext and EventHit are cleared after dispatch; ingest ring is drained.
+        let (more_ing, _ic, _ih, _it): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, 1u32)
+        assert !more_ing
+        let b_mid: HostBridge = rt_slot_take<HostBridge>(bh)
+        assert b_mid.current_event.hook_id == 0u16
+        assert b_mid.current_event_hit is .None
+        assert (b_mid.out_flags & (wire.OUT_CANCEL_EVENT | wire.OUT_CANCEL_INTERACT)) == 0u32
+        rt_slot_put<HostBridge>(bh, move b_mid)
+
+        // 3. Malformed MBI1 payload (missing EV_FLAG_COMMITTED) is dropped without calling handlers.
+        let bad_mbi: [u8; 64] = mbi
+        wire.put_u32_le(mut bad_mbi, 8u64, want_ev.flags & (~marrow.EV_FLAG_COMMITTED))
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, bad_mbi)
+        provide { BicDyn(sh) } {
+            assert rt_dispatch_inner(f_addr, dispatch_word) == 0u32
+        }
+
+        // Verify only bic_a and bic_b ran (pre_slot was NEVER double-fired), and bic_b still ran after bic_a called cancel_event.
+        let st_chk: BicDynState = std.hot.box_take<BicDynState>(sh)
+        assert st_chk.seen.len() == 2u64
+        assert st_chk.seen[0u64].slot == bic_a && st_chk.seen[1u64].slot == bic_b
+        assert st_chk.seen[0u64].op == wire.BMOD_OP_EXT_HOOK
+        assert (st_chk.seen[0u64].a1 & wire.EXT_HOOK_ID_MASK) == wire.EXT_HOOK_ID_BLOCK_INTERACT_COMMITTED.to_u64()
+        assert st_chk.seen[0u64].ev == want_ev
+        assert st_chk.seen[0u64].hit == .Some(want_hit)
+        assert st_chk.seen[0u64].block_at_pos == 70_123u32
+        assert st_chk.seen[0u64].is_server_hook && !st_chk.seen[0u64].has_ui_cap
+        assert st_chk.seen[1u64].ev == want_ev
+        assert st_chk.seen[1u64].block_at_pos == 70_123u32
+        st_chk.trap_slot = bic_a
+        std.hot.box_put<BicDynState>(sh, move st_chk)
+
+        // 4. 3-in-60 trap isolation quarantines bic_a while keeping bic_b active, then clears EXT_HOOK_ACTIVE_BIT when bic_b quarantines.
+        sys.SysC.msys_mem_write(f_addr + wire.HF_COMBAT_LOOT_MAILBOX, mbi)
+        provide { BicDyn(sh) } {
+            let _t0: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            let _t1: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            let _t2: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+        }
+        let cq1: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert cq1.loader.slots[bic_a.to_u64()].quarantined
+        assert !cq1.loader.slots[bic_b.to_u64()].quarantined
+        assert (cq1.active_hooks_mask & wire.EXT_HOOK_ACTIVE_BIT) != 0u64
+        rt_slot_put<RuntimeCore>(ch, move cq1)
+
+        let st_t2: BicDynState = std.hot.box_take<BicDynState>(sh)
+        st_t2.trap_slot = bic_b
+        std.hot.box_put<BicDynState>(sh, move st_t2)
+        provide { BicDyn(sh) } {
+            let _t3: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            let _t4: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+            let _t5: u32 = rt_dispatch_inner(f_addr, dispatch_word)
+        }
+        let cq2: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
+        assert cq2.loader.slots[bic_b.to_u64()].quarantined
+        assert cq2.loader.active_ext_hooks_mask == 0u64
+        assert (cq2.active_hooks_mask & wire.EXT_HOOK_ACTIVE_BIT) == 0u64
+        rt_slot_put<RuntimeCore>(ch, move cq2)
+    }
+}
