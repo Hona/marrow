@@ -10179,6 +10179,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
         }
         if (ad.worldBridge != null) {
             ad.worldBridge.clearAtmosphereSnapshot();
+            ad.worldBridge.clearWorldFog();
             ad.worldBridge.resetOpaqueDepth();
         }
         Mc264CameraOps camOps = ad.cameraOps;
@@ -12585,6 +12586,7 @@ public final class Mc264Adapter implements HostCoreRuntime.ServerCommandListener
             }
             if (ad.worldBridge != null) {
                 ad.worldBridge.clearAtmosphereSnapshot();
+                ad.worldBridge.clearWorldFog();
                 ad.worldBridge.resetOpaqueDepth();
             }
             Mc264CameraOps camOps = ad.cameraOps;

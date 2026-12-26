@@ -2565,6 +2565,8 @@ public final class Mc264HooksTest {
             "HANDLE_DYN_INST_VBO == 0x4000_000E");
         check(Long.valueOf(0x4000_000FL).equals(handles.get("HANDLE_OPAQUE_DEPTH_COPY")),
             "HANDLE_OPAQUE_DEPTH_COPY == 0x4000_000F");
+        check(Long.valueOf(0x4000_0010L).equals(handles.get("HANDLE_FOG_UBO")),
+            "HANDLE_FOG_UBO == 0x4000_0010");
 
         Path builtinClass = bridgeClass.resolveSibling("RenderpearlBuiltinPipelines.class");
         check(Files.isRegularFile(builtinClass), "RenderpearlBuiltinPipelines.class compiled alongside bridge");

@@ -130,6 +130,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final long HANDLE_DYN_INST_VBO = 0x4000_000EL;
     /** Matches {@code rhi.MRHI_HANDLE_OPAQUE_DEPTH_COPY} (lazily captured pre-translucent opaque scene depth). */
     public static final long HANDLE_OPAQUE_DEPTH_COPY = 0x4000_000FL;
+    /** Matches {@code rhi.MRHI_HANDLE_FOG_UBO} (3-frame ringed 32 B {@code std140} active world fog UBO, {@code u4}). */
+    public static final long HANDLE_FOG_UBO = 0x4000_0010L;
     /** Matches {@code rhi.MRHI_FIRST_USER_HANDLE}. */
     public static final long FIRST_USER_HANDLE = 16L;
     /** Upper 4-bit mask selecting disjoint user-handle {@code MRHI} namespaces. */
@@ -152,6 +154,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public static final int FRAME_UBO_BYTES = 256;
     /** Matches {@code rhi.MRHI_LIGHTS_UBO_BYTES} (16 B header + 16 * 32 B lights). */
     public static final int LIGHTS_UBO_BYTES = 528;
+    /** Matches {@code rhi.MRHI_FOG_UBO_BYTES} ({@code vec4 fogColor} + {@code vec4 fogRanges}, {@code std140}). */
+    public static final int FOG_UBO_BYTES = 32;
     /** Matches {@code rhi.MRHI_BONES_UBO_BYTES} (256 * 48 B row-major mat3x4). */
     public static final int BONES_UBO_BYTES = 12_288;
     /** Per-slot capacity of {@link #HANDLE_DYN_VBO} (1 MiB). */
@@ -351,6 +355,8 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private final GpuBuffer[] lightsUboRing = new GpuBuffer[RING_FRAMES];
     private final boolean[] lightsSlotNonZero = new boolean[RING_FRAMES];
     private final ByteBuffer zeroLightsHeader = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
+    private final GpuBuffer[] fogUboRing = new GpuBuffer[RING_FRAMES];
+    private final ByteBuffer fogUboScratch = ByteBuffer.allocateDirect(FOG_UBO_BYTES).order(ByteOrder.LITTLE_ENDIAN);
     private final double[] modLightsWorldPos = new double[MAX_MOD_LIGHTS * 3];
     private final float[] modLightsData = new float[MAX_MOD_LIGHTS * 5]; // radius, r, g, b, intensity
     private int modLightsCount;
@@ -370,6 +376,13 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     private float worldAmbientFloor;
     private float worldNightVision;
     private float worldBrightness;
+    // Active post-override world fog written to HANDLE_FOG_UBO (u4) for v32 MESH_FLAG_FOG (render thread only).
+    private boolean hasWorldFog;
+    private float worldFogR, worldFogG, worldFogB, worldFogA;
+    private float worldFogEnvStart = Float.MAX_VALUE;
+    private float worldFogEnvEnd = Float.MAX_VALUE;
+    private float worldFogRdStart = Float.MAX_VALUE;
+    private float worldFogRdEnd = Float.MAX_VALUE;
     // Latest unmodified vanilla atmosphere snapshot written to FrameUbo bytes 128..256 (render thread only).
     private boolean hasAtmoSnapshot;
     private float atmoFogR, atmoFogG, atmoFogB, atmoFogA;
@@ -689,12 +702,76 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         this.hasAtmoSnapshot = false;
     }
 
+    /**
+     * Updates the active post-override world fog written into {@link #HANDLE_FOG_UBO} ({@code u4},
+     * 32 B {@code std140}) for {@code MESH_FLAG_FOG} draws. Non-finite color channels reset to the
+     * safe no-fog default; a non-finite range endpoint disables only that range pair
+     * ({@link Float#MAX_VALUE}). Zero heap allocations.
+     */
+    public void setWorldFog(
+        float fogR, float fogG, float fogB, float fogA,
+        float envStart, float envEnd, float rdStart, float rdEnd
+    ) {
+        if (!Float.isFinite(fogR) || !Float.isFinite(fogG) || !Float.isFinite(fogB) || !Float.isFinite(fogA)) {
+            clearWorldFog();
+            return;
+        }
+        this.worldFogR = fogR;
+        this.worldFogG = fogG;
+        this.worldFogB = fogB;
+        this.worldFogA = Math.max(0.0f, Math.min(1.0f, fogA));
+        if (Float.isFinite(envStart) && Float.isFinite(envEnd)) {
+            this.worldFogEnvStart = envStart;
+            this.worldFogEnvEnd = envEnd;
+        } else {
+            this.worldFogEnvStart = Float.MAX_VALUE;
+            this.worldFogEnvEnd = Float.MAX_VALUE;
+        }
+        if (Float.isFinite(rdStart) && Float.isFinite(rdEnd)) {
+            this.worldFogRdStart = rdStart;
+            this.worldFogRdEnd = rdEnd;
+        } else {
+            this.worldFogRdStart = Float.MAX_VALUE;
+            this.worldFogRdEnd = Float.MAX_VALUE;
+        }
+        this.hasWorldFog = true;
+    }
+
+    /**
+     * Updates the active world fog from a post-override {@link net.minecraft.client.renderer.fog.FogData},
+     * or resets to the safe no-fog default when {@code fog} or {@code fog.color} is {@code null}.
+     */
+    public void setWorldFog(net.minecraft.client.renderer.fog.FogData fog) {
+        if (fog == null || fog.color == null) {
+            clearWorldFog();
+            return;
+        }
+        setWorldFog(
+            fog.color.x, fog.color.y, fog.color.z, fog.color.w,
+            fog.environmentalStart, fog.environmentalEnd,
+            fog.renderDistanceStart, fog.renderDistanceEnd
+        );
+    }
+
+    /** Resets the cached active world fog to the safe no-fog default (alpha {@code 0}, {@link Float#MAX_VALUE} ranges). */
+    public void clearWorldFog() {
+        this.hasWorldFog = false;
+        this.worldFogR = 0.0f;
+        this.worldFogG = 0.0f;
+        this.worldFogB = 0.0f;
+        this.worldFogA = 0.0f;
+        this.worldFogEnvStart = Float.MAX_VALUE;
+        this.worldFogEnvEnd = Float.MAX_VALUE;
+        this.worldFogRdStart = Float.MAX_VALUE;
+        this.worldFogRdEnd = Float.MAX_VALUE;
+    }
+
     private static float finiteOrZero(float v) {
         return Float.isFinite(v) ? v : 0.0f;
     }
 
     private static boolean isBuiltinBuffer(long handle) {
-        return handle == HANDLE_DYN_INST_VBO;
+        return handle == HANDLE_DYN_INST_VBO || handle == HANDLE_FOG_UBO;
     }
 
     public void registerBuffer(long handle, GpuBuffer buf) {
@@ -2244,6 +2321,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             return 0;
         }
         syncWorldLightEnv(mc);
+        syncWorldFog(mc);
         RenderFrameSync rfs = runtime != null ? runtime.renderFrameSync() : null;
         // Defer encoder.submit() to Minecraft.renderFrame() so world-post does not stall the GPU pipeline.
         return flushQueue(pendingStreams, device, color, rt.getDepthTextureView(), rt.width, rt.height, rfs, runtime, false, false, true, stopBeforeSceneCopy);
@@ -2346,6 +2424,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
                 worldRingAdvancedThisFrame = true;
                 ensureBuiltins(device, encoder);
                 writeFrameUbo(encoder, width, height, rfs);
+                writeFogUbo(encoder, true);
             } else {
                 ensureBuiltins(device, encoder);
             }
@@ -2470,6 +2549,16 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             ByteBuffer z = ByteBuffer.allocateDirect(LIGHTS_UBO_BYTES);
             encoder.writeToBuffer(lightsUboRing[ringSlot].slice(), z);
         }
+        if (fogUboRing[ringSlot] == null) {
+            fogUboRing[ringSlot] = device.createBuffer(
+                () -> "marrow_fog_ubo_" + ringSlot,
+                GpuBuffer.USAGE_UNIFORM | GpuBuffer.USAGE_COPY_DST,
+                FOG_UBO_BYTES
+            );
+            if (activeIsUi) {
+                writeFogUbo(encoder, false);
+            }
+        }
         if (bonesUbo == null) {
             bonesUbo = device.createBuffer(
                 () -> "marrow_bones_ubo",
@@ -2560,6 +2649,33 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         this.worldBrightness = br;
     }
 
+    private void syncWorldFog(Minecraft mc) {
+        if (mc != null && mc.level != null && mc.gameRenderer != null && mc.gameRenderer.gameRenderState() != null) {
+            net.minecraft.client.renderer.state.level.LevelRenderState lrs =
+                mc.gameRenderer.gameRenderState().levelRenderState;
+            if (lrs != null && lrs.cameraRenderState != null) {
+                setWorldFog(lrs.cameraRenderState.fogData);
+                return;
+            }
+        }
+        clearWorldFog();
+    }
+
+    private void writeFogUbo(CommandEncoder encoder, boolean useActive) {
+        fogUboScratch.clear();
+        if (useActive && hasWorldFog) {
+            fogUboScratch.putFloat(worldFogR).putFloat(worldFogG).putFloat(worldFogB).putFloat(worldFogA);
+            fogUboScratch.putFloat(worldFogEnvStart).putFloat(worldFogEnvEnd)
+                .putFloat(worldFogRdStart).putFloat(worldFogRdEnd);
+        } else {
+            fogUboScratch.putFloat(0.0f).putFloat(0.0f).putFloat(0.0f).putFloat(0.0f);
+            fogUboScratch.putFloat(Float.MAX_VALUE).putFloat(Float.MAX_VALUE)
+                .putFloat(Float.MAX_VALUE).putFloat(Float.MAX_VALUE);
+        }
+        fogUboScratch.flip();
+        encoder.writeToBuffer(fogUboRing[ringSlot].slice(), fogUboScratch);
+    }
+
     private void writeFrameUbo(CommandEncoder encoder, int width, int height, RenderFrameSync rfs) {
         frameUboScratch.clear();
         if (rfs != null) {
@@ -2633,6 +2749,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
     public GpuBuffer buffer(long handle) {
         if (handle == HANDLE_FRAME_UBO) return frameUboRing[ringSlot];
         if (handle == HANDLE_LIGHTS_UBO) return lightsUboRing[ringSlot];
+        if (handle == HANDLE_FOG_UBO) return fogUboRing[ringSlot];
         if (handle == HANDLE_BONES_UBO) return bonesUbo;
         if (handle == HANDLE_DYN_VBO) {
             if (activeIsUi) {
@@ -3026,6 +3143,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
             if (dynIboRing[i] != null) { dynIboRing[i].close(); dynIboRing[i] = null; }
             if (lightsUboRing[i] != null) { lightsUboRing[i].close(); lightsUboRing[i] = null; }
             lightsSlotNonZero[i] = false;
+            if (fogUboRing[i] != null) { fogUboRing[i].close(); fogUboRing[i] = null; }
         }
         modLightsCount = 0;
         if (bonesUbo != null) { bonesUbo.close(); bonesUbo = null; }
@@ -3050,6 +3168,7 @@ public final class RenderpearlWorldBridge implements RenderpearlMrhiReplayer.Res
         uboEpochAdvancedByBeginFrame = false;
         uboEpochReadyThisWorldPost = false;
         hasAtmoSnapshot = false;
+        clearWorldFog();
         layoutCache.clear();
     }
 }

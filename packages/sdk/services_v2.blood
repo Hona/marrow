@@ -2517,7 +2517,7 @@ pub shareable service Gpu {
     /// All mods share one per-frame `1 MiB` (`1,048,576 B`) instance buffer (`112 B` per instance,
     /// `9,362` max) and one `MRHI` world stream of `1 MiB` (`1,048,576 B`) with the shared arena
     /// (`61,440 B` inline without one), which also holds the `16 B` header, `32 B` instance-write
-    /// prefix, `88 B` pass envelope, `136 B` per active pass, `168 B` per merged batch, and any
+    /// prefix, `88 B` pass envelope, `176 B` per active pass, `168 B` per merged batch, and any
     /// `bones_upload` or `light_emit` uploads (at most `9,358` instances in one batch with no bone
     /// or light uploads, or `544` inline). Ready instances are packed without distance sorting in
     /// pass order: opaque, then cutout (`MESH_FLAG_CUTOUT`), then translucent

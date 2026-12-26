@@ -96,6 +96,10 @@ pub const MESH_FLAG_PREMULTIPLIED: u16 = 1u16 << 6u16
 /// (`block_light` and `sky_light` in `0..=240`, `emissive` in `Q3.5`, `ao` in `0..=255`).
 pub const MESH_FLAG_WORLD_LIT: u16 = 1u16 << 7u16
 
+/// `MeshInstance.meta[2]` bit `8`: blend shaded `v32` output RGB into the frame's active world fog
+/// (spherical environmental and cylindrical render-distance fog) after cutout discard, preserving alpha.
+pub const MESH_FLAG_FOG: u16 = 1u16 << 8u16
+
 /// Sampler texture unit assigned to `uSceneDepth` (blitted depth snapshot for translucent meshes).
 pub const SAMPLER_SCENE_DEPTH_UNIT: i32 = 3i32
 
