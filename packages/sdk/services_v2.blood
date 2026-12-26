@@ -1230,7 +1230,10 @@ pub shareable service Ui {
     fn hit_test(r: Rect) -> bool
     /// Runs default container slot gestures and publishes `hovered_ingredient` on hover.
     fn slot(id: str, stack: ItemView, r: Rect) -> SlotAction
-    /// Runs container slot gestures with `SLOT_FLAG_*` display and behavior options.
+    /// Runs container slot gestures with `SLOT_FLAG_*` display and behavior options, including
+    /// bound `ACTION_HOTBAR_1..=9`, `ACTION_SWAP_HANDS`, and `ACTION_DROP` shortcuts (suppressed
+    /// while an editable text box is focused), middle-click `Clone`, and multi-slot `QuickCraft`
+    /// drag splitting when a carried stack is known (see `SlotAction` and `Ui.drag_slots`).
     fn slot_ex(id: str, stack: ItemView, r: Rect, flags: u8) -> SlotAction
     /// Returns the item or fluid currently hovered in any slot this frame.
     fn hovered_ingredient() -> Option<ItemView>
@@ -1240,7 +1243,9 @@ pub shareable service Ui {
     fn drag_payload() -> DragPayload
     /// Replaces the active cross-mod drag-and-drop payload (pass `drag_payload_none()` to clear).
     fn set_drag_payload(p: DragPayload)
-    /// Copies up to `out.len()` visited quick-craft drag slot IDs into `out` and returns the count written.
+    /// Copies up to `out.len()` deduplicated 0-based per-owner base-layer `Ui.slot` / `Ui.slot_ex`
+    /// emission indices (in visit order) from the active or just-completed multi-slot `QuickCraft`
+    /// drag into `out` and returns the count written (`0` when fewer than `2` slots were visited).
     fn drag_slots(mut out: [u32]) -> u32
     /// Runs a continuous or stepped draggable axis (slider or scrollbar) returning `(value, interaction)`.
     fn drag_axis(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, vertical: bool, r: Rect) -> (f32, Interaction)
@@ -1446,8 +1451,10 @@ pub shareable service Ui {
     fn menu_title_key(mut out: [u8]) -> u32
     /// Publishes opt-out flags (`MENU_SCREEN_META_OPT_MASK`: `MENU_SCREEN_FLAG_DISABLE_TWEAKS`,
     /// `MENU_SCREEN_FLAG_DISABLE_WHEEL`, `MENU_SCREEN_FLAG_DISABLE_OVERLAYS`) and the
-    /// cursor-carried `ItemView` for the current `MarrowScreen` during `HOOK_HUD_2D`. Fails with
-    /// `SVC_ERR_BAD_ARG` when `flags` sets bits outside `MENU_SCREEN_META_OPT_MASK`.
+    /// cursor-carried `ItemView` for the current `MarrowScreen` during `HOOK_HUD_2D` (also used
+    /// by `Ui.slot_ex` to arm multi-slot `QuickCraft` drag splitting; call before drawing slots
+    /// for same-frame updates). Fails with `SVC_ERR_BAD_ARG` when `flags` sets bits outside
+    /// `MENU_SCREEN_META_OPT_MASK`.
     ///
     /// Denied on `.Server` hooks with `SVC_ERR_DENIED`.
     fn set_screen_menu_meta(flags: u32, carried: ItemView)

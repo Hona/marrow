@@ -306,40 +306,64 @@ pub fn interaction_none() -> Interaction {
     }
 }
 
-/// High-level container slot action emitted by `Ui.slot`.
+/// High-level container slot action emitted by `Ui.slot` and `Ui.slot_ex`.
+///
+/// Live input emits `None`, `PickupAll`, `PickupHalf`, `QuickMove`, `HotbarSwap`, `Drop`,
+/// `Clone`, `PickupAllMatching`, and `QuickCraft`. Because `Ui.slot_ex` does not take the
+/// authoritative carried stack, live left and right clicks always emit `PickupAll` and
+/// `PickupHalf` (matching vanilla `PICKUP` button `0`/`1` and `storage.apply_click`), never
+/// `PlaceAll` or `PlaceOne`; handle `PlaceAll` alongside `PickupAll` and `PlaceOne` alongside
+/// `PickupHalf` for `sim_set_slot_action` and synthetic callers.
 @derive(Copy, Eq)
 pub enum SlotAction {
     /// No container action occurred on this slot this frame.
     None
-    /// Pick up or swap the full slot stack with the cursor.
+    /// Primary (left) click on the slot: pick up, place, merge, or swap against the cursor stack.
+    /// Emitted by live `Ui.slot` / `Ui.slot_ex` whether or not the cursor holds a stack.
     PickupAll
-    /// Split and pick up half of the slot stack (rounded up).
+    /// Secondary (right) click on the slot: pick up half (rounded up) or place one from the cursor.
+    /// Emitted by live `Ui.slot` / `Ui.slot_ex` whether or not the cursor holds a stack.
     PickupHalf
-    /// Place the entire cursor stack into the slot.
+    /// Place the entire cursor stack into the slot (synthetic / `sim_set_slot_action` only; live
+    /// `Ui.slot` / `Ui.slot_ex` emits `PickupAll` so callers resolve against authoritative state).
     PlaceAll
-    /// Place a single unit from the cursor stack into the slot.
+    /// Place a single unit from the cursor stack into the slot (synthetic / `sim_set_slot_action`
+    /// only; live `Ui.slot` / `Ui.slot_ex` emits `PickupHalf`).
     PlaceOne
     /// Shift-click quick-move the slot stack between paired inventories.
     QuickMove
-    /// Swap the slot stack with hotbar slot `bar_slot` (`0..=8`).
+    /// Swap the hovered slot stack with hotbar slot `bar_slot` (`0..=8`, bound to
+    /// `ACTION_HOTBAR_1..=ACTION_HOTBAR_9`) or the offhand slot (`40`, bound to
+    /// `ACTION_SWAP_HANDS`, matching `storage.CONTAINER_SWAP_OFFHAND_PARAM`). Suppressed while
+    /// an editable text box holds focus, while a carried stack is known, or when no screen is open.
     HotbarSwap {
-        /// Zero-based hotbar slot index (`0..=8`).
+        /// Zero-based hotbar slot index (`0..=8`), or `40` for the player offhand slot.
         bar_slot: u8
     }
-    /// Drop one unit (`full_stack = false`) or the whole stack (`full_stack = true`) into the world.
+    /// Drop one unit (`full_stack = false`) or the whole stack (`full_stack = true`) from an
+    /// occupied hovered slot on `ACTION_DROP`. Suppressed while an editable text box holds focus,
+    /// while a carried stack is known, or when no screen is open.
     Drop {
-        /// True when dropping the entire stack (`Ctrl+Q`), false for one item (`Q`).
+        /// True when dropping the entire stack (`Ctrl` + `ACTION_DROP`), false for one item.
         full_stack: bool
     }
-    /// Middle-click creative clone of the hovered stack.
+    /// Middle-click (mouse button `2`) creative clone of the hovered slot. (A rebound
+    /// `key.pickItem` is not yet in `ACTION_*`; a hotbar, swap-hands, or drop binding assigned
+    /// to middle click takes priority when the cursor is empty.)
     Clone
-    /// Double-click gather of all matching stacks into the cursor.
+    /// Double-click gather of all matching stacks into the cursor (emitted on an empty slot).
     PickupAllMatching
-    /// Multi-slot drag distribution completing a quick-craft gesture.
+    /// Multi-slot drag distribution completing a quick-craft gesture. Emitted once on button
+    /// release (on the first visited slot drawn that frame) after dragging across `2` or more
+    /// compatible base-layer slots while a carried stack is known via `Ui.set_screen_menu_meta`
+    /// or the mirrored player carried stack (`count > 1` for left/right, `count > 0` for middle).
+    /// Read the visited 0-based per-owner base-layer slot emission indices (in visit order) with
+    /// `Ui.drag_slots`, and map `drag_mode` `1`/`2`/`3` to `storage.QUICK_CRAFT_BEGIN_*`,
+    /// `QUICK_CRAFT_ADD_*`, and `QUICK_CRAFT_END_*` when calling `storage.apply_click`.
     QuickCraft {
         /// Drag distribution mode (`0` none, `1` even split, `2` single each, `3` creative clone).
         drag_mode: u8
-        /// Number of slots visited during the drag gesture.
+        /// Number of deduplicated slots visited during the drag gesture (`2..=255`).
         slot_count: u8
     }
 }

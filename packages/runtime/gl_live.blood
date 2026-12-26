@@ -48,6 +48,7 @@ priv struct RtAgentMouse {
     pub extra_buttons: u32
     pub left_clicked: bool
     pub right_clicked: bool
+    pub mid_clicked: bool
     pub last_host_x: f32
     pub last_host_y: f32
     pub has_host_pos: bool
@@ -66,6 +67,7 @@ priv fn RtAgentMouse.new() -> RtAgentMouse {
         extra_buttons: 0u32,
         left_clicked: false,
         right_clicked: false,
+        mid_clicked: false,
         last_host_x: 0.0f32,
         last_host_y: 0.0f32,
         has_host_pos: false,
@@ -84,6 +86,7 @@ priv fn RtAgentMouse.clear(mut m: RtAgentMouse) {
     m.extra_buttons = 0u32
     m.left_clicked = false
     m.right_clicked = false
+    m.mid_clicked = false
     m.last_host_x = 0.0f32
     m.last_host_y = 0.0f32
     m.has_host_pos = false
@@ -98,6 +101,7 @@ priv struct RtAgentMouseSample {
     pub left_down: bool
     pub left_clicked: bool
     pub right_clicked: bool
+    pub mid_clicked: bool
     pub buttons: u32
 }
 
@@ -2984,6 +2988,9 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
                 }
                 aux_sl35[0u64].agent_mouse.right_down = true
             } else if ev.button == 2u8 {
+                if !aux_sl35[0u64].agent_mouse.mid_down {
+                    aux_sl35[0u64].agent_mouse.mid_clicked = true
+                }
                 aux_sl35[0u64].agent_mouse.mid_down = true
             } else if ev.button < 32u8 {
                 aux_sl35[0u64].agent_mouse.extra_buttons = aux_sl35[0u64].agent_mouse.extra_buttons | (1u32 << ev.button.to_u32())
@@ -3012,6 +3019,7 @@ priv fn rt_gl_aux_step_agent_mouse(raw_host_x: f32, raw_host_y: f32) -> Option<R
         left_down: aux_sl35[0u64].agent_mouse.left_down,
         left_clicked: aux_sl35[0u64].agent_mouse.left_clicked,
         right_clicked: aux_sl35[0u64].agent_mouse.right_clicked,
+        mid_clicked: aux_sl35[0u64].agent_mouse.mid_clicked,
         buttons: b0 | b1 | b2 | aux_sl35[0u64].agent_mouse.extra_buttons,
     })
 }
@@ -3026,6 +3034,7 @@ priv fn rt_gl_aux_consume_agent_mouse_edges() needs { RtC } {
     let aux_sl36: [RtGlAux] = std.Box.view_of_mut<RtGlAux>(mut aux_bx36)
     aux_sl36[0u64].agent_mouse.left_clicked = false
     aux_sl36[0u64].agent_mouse.right_clicked = false
+    aux_sl36[0u64].agent_mouse.mid_clicked = false
 }
 
 /// Validates and decodes a `1,984`-byte hex `MSFU` v1 packet into `out_raw` (`992` bytes).

@@ -1958,7 +1958,11 @@ priv fn uit_run_cross_mod_focus_case(
         uit_push_mouse_btn(ce, 1i32, 1i32)
         let in_cap_r: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
         assert (in_cap_r & wire.OUT_CANCEL_EVENT) != 0u32
-        uit_push_key(ce, marrow.KEY_TAB, 1i32, 0u8)
+        raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 7u32)
+        uit_push_mouse_btn(ce, 2i32, wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_HOTBAR_9))
+        let in_cap_mm: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        assert (in_cap_mm & wire.OUT_CANCEL_EVENT) != 0u32
+        uit_push_key(ce, marrow.KEY_TAB, wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_DROP), 0u8)
         let in_cap_k: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
         assert (in_cap_k & wire.OUT_CANCEL_EVENT) != 0u32
         uit_push_char(ce, 0x7Au32)
@@ -1966,8 +1970,9 @@ priv fn uit_run_cross_mod_focus_case(
         assert (in_cap_c & wire.OUT_CANCEL_EVENT) != 0u32
         {
             let c_chk: RuntimeCore = rt_slot_take<RuntimeCore>(ch)
-            assert !c_chk.mouse_clicked && !c_chk.mouse_right_clicked
+            assert !c_chk.mouse_clicked && !c_chk.mouse_right_clicked && !c_chk.mouse_middle_clicked
             assert c_chk.typed_keys.len() == 0u64 && c_chk.typed_chars.len() == 0u64
+            assert c_chk.typed_slot_actions.len() == 0u64
             rt_slot_put<RuntimeCore>(ch, move c_chk)
         }
         let _h_cap: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
@@ -1978,6 +1983,8 @@ priv fn uit_run_cross_mod_focus_case(
         let _in_cap_mu: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
         uit_push_mouse_btn(ce, 1i32, 0i32)
         let _in_cap_ru: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
+        uit_push_mouse_btn(ce, 2i32, 0i32)
+        let _in_cap_mmu: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
         uit_push_key(ce, marrow.KEY_TAB, 0i32, 0u8)
         let _in_cap_ku: u32 = rt_dispatch_inner(f_addr, wire.HOOK_INPUT)
         let _e_cap2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_FRAME_END)
@@ -2007,5 +2014,257 @@ test "ui_input_cross_mod_text_field_click_focus_both_orders" {
         uit_run_cross_mod_focus_case(false, false)
         uit_run_cross_mod_focus_case(true, true)
         uit_run_cross_mod_focus_case(false, true)
+    }
+}
+
+priv fn uit_set_hud_frame(mut core: RuntimeCore, mx: f32, my: f32, buttons: u32, screen_open: u32, now_ms: u64) {
+    wire.put_i32_le(mut core.frame.bytes, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut core.frame.bytes, wire.HF_FB_HEIGHT, 360i32)
+    wire.put_f32_le(mut core.frame.bytes, wire.HF_GUI_SCALE, 2.0f32)
+    wire.put_f32_le(mut core.frame.bytes, wire.HF_MOUSE_X, mx * 2.0f32)
+    wire.put_f32_le(mut core.frame.bytes, wire.HF_MOUSE_Y, my * 2.0f32)
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MOUSE_BUTTONS, buttons)
+    wire.put_u32_le(mut core.frame.bytes, wire.HF_MC_SCREEN_OPEN, screen_open)
+    wire.put_u64_le(mut core.frame.bytes, wire.HF_WALL_TIME_NS, now_ms * 1_000_000u64)
+}
+
+test "issue_1094_slot_ex_runtime_actions_and_drag_split" {
+    // 1. apply_client_event_ex collects bound ACTION_* slot shortcuts and middle click.
+    let c0: RuntimeCore = RuntimeCore.new()
+    // Unbound Q (action_mask == 0) is NOT queued as a slot action.
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_Q.to_i32(),
+        b: wire.pack_input_event_b(1u32, 0u32), c: 0u32,
+    }, false, false)
+    assert c0.typed_slot_actions.len() == 0u64
+    // Rebound G -> ACTION_DROP with Ctrl, plus release ignored.
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: marrow.MOD_CTRL.to_u16(), a: 71i32,
+        b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_DROP), c: 0u32,
+    }, false, false)
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: 0u16, a: 71i32,
+        b: wire.pack_input_event_b(0u32, 1u32 << marrow.ACTION_DROP), c: 0u32,
+    }, false, false)
+    // Unmapped SDL3 scancode (-1) -> ACTION_SWAP_HANDS.
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: 0u16, a: -1i32,
+        b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_SWAP_HANDS), c: 257u32,
+    }, false, false)
+    // Self-modifier key (Left Ctrl) bound to ACTION_HOTBAR_1 strips MOD_CTRL.
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: marrow.MOD_CTRL.to_u16(), a: marrow.KEY_LEFT_CONTROL.to_i32(),
+        b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_HOTBAR_1), c: 0u32,
+    }, false, false)
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_LEFT_CONTROL.to_i32(),
+        b: wire.pack_input_event_b(0u32, 1u32 << marrow.ACTION_HOTBAR_1), c: 0u32,
+    }, false, false)
+    // capture_typing == true suppresses keyboard slot shortcuts.
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_2.to_i32(),
+        b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_HOTBAR_2), c: 0u32,
+    }, false, true)
+    // Mouse buttons: 0/1 never enqueue slot actions; 2 sets mouse_middle_clicked; 3 enqueues is_mouse = true.
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_MOUSE_BTN, mods: 0u16, a: 0i32,
+        b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_HOTBAR_3), c: 1u32,
+    }, false, false)
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_MOUSE_BTN, mods: 0u16, a: 2i32,
+        b: wire.pack_input_event_b(1u32, 0u32), c: 2u32,
+    }, false, false)
+    let _ = apply_client_event_ex(mut c0, wire.EventRecord {
+        kind: wire.EV_MOUSE_BTN, mods: 0u16, a: 3i32,
+        b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_HOTBAR_9), c: 4u32,
+    }, false, false)
+    assert c0.mouse_middle_clicked
+    assert c0.typed_slot_actions.len() == 4u64
+    assert c0.typed_slot_actions[0u64].action_mask == (1u32 << marrow.ACTION_DROP)
+        && c0.typed_slot_actions[0u64].mods == marrow.MOD_CTRL
+        && !c0.typed_slot_actions[0u64].is_mouse
+    assert c0.typed_slot_actions[1u64].action_mask == (1u32 << marrow.ACTION_SWAP_HANDS)
+    assert c0.typed_slot_actions[2u64].action_mask == (1u32 << marrow.ACTION_HOTBAR_1)
+        && (c0.typed_slot_actions[2u64].mods & marrow.MOD_CTRL) == 0u8
+    assert c0.typed_slot_actions[3u64].action_mask == (1u32 << marrow.ACTION_HOTBAR_9)
+        && c0.typed_slot_actions[3u64].is_mouse
+
+    // 2. End-to-end rt_dispatch_hud_pre -> OP_UI_SLOT_EX & OP_UI_DRAG_SLOTS via BmodUiLayer.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = rt_slot_take<HostBridge>(bh)
+        let prev_u: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+        defer {
+            let _db: HostBridge = rt_slot_take<HostBridge>(bh)
+            rt_slot_put<HostBridge>(bh, move prev_b)
+            let _du: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_slot_put<ui.UiContext>(uh, move prev_u)
+        }
+        let slot: u32 = BUILTIN_MOD_COUNT
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let nb: HostBridge = HostBridge.new()
+        rt_slot_mod_id_set(mut nb, slot, "trough")
+        nb.active_mod_id = "trough"
+        nb.active_mod_slot = slot
+        assert rtw_show_screen_here(mut nb, slot, 42u16, 0i32, 0u64)
+        rt_slot_put<HostBridge>(bh, move nb)
+        rt_slot_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        let core: RuntimeCore = RuntimeCore.new()
+        let vctx: marrow.VtableCallCtx = lt_mock_vctx(slot, abi_vtable.SVC_ALL_MASK)
+        let in_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(4096u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+
+        let r0: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32)
+        let r1: marrow.Rect = marrow.rect(30.0f32, 20.0f32, 18.0f32, 18.0f32)
+        let r2: marrow.Rect = marrow.rect(50.0f32, 20.0f32, 18.0f32, 18.0f32)
+        let wheat: marrow.ItemView = marrow.item_view_empty()
+        wheat.id = "minecraft:wheat"
+        wheat.count = 10u32
+        let ms_open: u32 = 1u32 | RT_MC_SCREEN_MARROW
+
+        // 2a. Unbound Q stays None; rebound G -> Ctrl+ACTION_DROP emits Drop { full_stack: true }.
+        uit_set_hud_frame(mut core, 18.0f32, 28.0f32, 0u32, ms_open, 1000u64)
+        let _ = apply_client_event_ex(mut core, wire.EventRecord {
+            kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_Q.to_i32(),
+            b: wire.pack_input_event_b(1u32, 0u32), c: 0u32,
+        }, false, false)
+        let _ph0: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_clone(wheat), r0, 0u8) == marrow.SlotAction.None
+            }
+        }
+        core.typed_keys.clear()
+        core.typed_keys_repeat_mask = 0u64
+
+        uit_set_hud_frame(mut core, 18.0f32, 28.0f32, 0u32, ms_open, 1020u64)
+        let _ = apply_client_event_ex(mut core, wire.EventRecord {
+            kind: wire.EV_KEY, mods: marrow.MOD_CTRL.to_u16(), a: 71i32,
+            b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_DROP), c: 0u32,
+        }, false, false)
+        let _ph1: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        assert core.typed_slot_actions.len() == 0u64
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_clone(wheat), r0, 0u8) == marrow.SlotAction.Drop { full_stack: true }
+            }
+        }
+        core.typed_keys.clear()
+        core.typed_keys_repeat_mask = 0u64
+
+        // 2b. Middle click via EV_MOUSE_BTN emits Clone.
+        uit_set_hud_frame(mut core, 18.0f32, 28.0f32, 4u32, ms_open, 1040u64)
+        let _ = apply_client_event_ex(mut core, wire.EventRecord {
+            kind: wire.EV_MOUSE_BTN, mods: 0u16, a: 2i32,
+            b: wire.pack_input_event_b(1u32, 0u32), c: 2u32,
+        }, false, false)
+        let _ph2: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_clone(wheat), r0, 0u8) == marrow.SlotAction.Clone
+            }
+        }
+
+        // 2c. Multi-slot QuickCraft right-drag using mirrored core.inv.carried (no set_screen_menu_meta).
+        core.inv.carried = RtInvSlot {
+            item_key: std.hash.xxh64("minecraft:wheat", 0u64),
+            amount: 6i32,
+            max_stack: 64i32,
+            meta_hash: 0u64,
+        }
+        uit_set_hud_frame(mut core, 18.0f32, 28.0f32, 2u32, ms_open, 1100u64)
+        let _ = apply_client_event_ex(mut core, wire.EventRecord {
+            kind: wire.EV_MOUSE_BTN, mods: 0u16, a: 1i32,
+            b: wire.pack_input_event_b(1u32, 0u32), c: 3u32,
+        }, false, false)
+        let _ph3: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_empty(), r0, 0u8) == marrow.SlotAction.None
+                assert marrow.Ui.slot_ex("s1", marrow.item_view_empty(), r1, 0u8) == marrow.SlotAction.None
+                assert marrow.Ui.slot_ex("s2", marrow.item_view_empty(), r2, 0u8) == marrow.SlotAction.None
+            }
+        }
+        {
+            let b_e: HostBridge = rt_slot_take<HostBridge>(bh)
+            let u_e: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            rt_virt_menu_end_hud(mut b_e, mut u_e)
+            let .Some(si) = rt_active_menu_screen_info(b_e) else { assert false; return }
+            assert (si.flags & marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING) != 0u32
+            assert (si.flags & marrow.MENU_SCREEN_FLAG_QUICK_CRAFT_RMB) != 0u32
+            rt_slot_put<ui.UiContext>(uh, move u_e)
+            rt_slot_put<HostBridge>(bh, move b_e)
+        }
+
+        uit_set_hud_frame(mut core, 58.0f32, 28.0f32, 2u32, ms_open, 1120u64)
+        let _ph4: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_empty(), r0, 0u8) == marrow.SlotAction.None
+                assert marrow.Ui.slot_ex("s1", marrow.item_view_empty(), r1, 0u8) == marrow.SlotAction.None
+                assert marrow.Ui.slot_ex("s2", marrow.item_view_empty(), r2, 0u8) == marrow.SlotAction.None
+            }
+        }
+
+        uit_set_hud_frame(mut core, 58.0f32, 28.0f32, 0u32, ms_open, 1140u64)
+        let _ph5: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_empty(), r0, 0u8) == marrow.SlotAction.QuickCraft { drag_mode: 2u8, slot_count: 2u8 }
+                assert marrow.Ui.slot_ex("s1", marrow.item_view_empty(), r1, 0u8) == marrow.SlotAction.None
+                assert marrow.Ui.slot_ex("s2", marrow.item_view_empty(), r2, 0u8) == marrow.SlotAction.None
+                let ds_out: [u32; 4] = [0u32; 4]
+                assert marrow.Ui.drag_slots(mut ds_out) == 2u32
+                assert ds_out[0u64] == 0u32 && ds_out[1u64] == 2u32
+            }
+        }
+        core.inv.carried = rt_inv_slot_empty()
+
+        // 2d. Screen transition clears middle click, queued slot actions, and active/finished drag.
+        {
+            let u_tr: ui.UiContext = rt_slot_take<ui.UiContext>(uh)
+            ui.set_middle_down(mut u_tr, true)
+            ui.set_middle_click(mut u_tr, true)
+            ui.set_right_down(mut u_tr, true)
+            ui.push_slot_action_input(mut u_tr, 1u32 << marrow.ACTION_HOTBAR_1, 0u8, false)
+            rt_clear_ui_ctx_on_screen_transition(mut u_tr)
+            assert !u_tr.mouse_middle_clicked && !u_tr.mouse_middle_down && !u_tr.mouse_right_down && !u_tr.middle_released
+            assert ui.drag_slots_len(u_tr) == 0u64
+            rt_slot_put<ui.UiContext>(uh, move u_tr)
+        }
+
+        // 2e. Vanilla MENU_SCREEN_FLAG_TEXT_FOCUSED suppresses keyboard slot shortcuts on overlays.
+        {
+            let b_v: HostBridge = rt_slot_take<HostBridge>(bh)
+            b_v.marrow_screen_open = false
+            b_v.active_screen_id = 0u32
+            b_v.menu.info = .Some(marrow.MenuInfo {
+                menu_type_hash: 1u64, container_id: 7i32, state_id: 1i32,
+                slot_count: 0u32, player_slot_count: 0u32, data_count: 0u32, offer_count: 0u32,
+            })
+            let vsi: marrow.MenuScreenInfo = marrow.menu_screen_info_empty()
+            vsi.container_id = 7i32
+            vsi.flags = marrow.MENU_SCREEN_FLAG_CREATIVE | marrow.MENU_SCREEN_FLAG_TEXT_FOCUSED
+            b_v.menu.screen_info = .Some(vsi)
+            rt_slot_put<HostBridge>(bh, move b_v)
+        }
+        uit_set_hud_frame(mut core, 18.0f32, 28.0f32, 0u32, 1u32, 1200u64)
+        let _ = apply_client_event_ex(mut core, wire.EventRecord {
+            kind: wire.EV_KEY, mods: 0u16, a: marrow.KEY_1.to_i32(),
+            b: wire.pack_input_event_b(1u32, 1u32 << marrow.ACTION_HOTBAR_1), c: 0u32,
+        }, false, false)
+        let _ph6: RtHudPhase = rt_dispatch_hud_pre(mut core, bh, uh, 0u64)
+        provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.Ui = marrow.BmodUiLayer(vctx) } {
+                assert marrow.Ui.slot_ex("s0", marrow.item_view_clone(wheat), r0, 0u8) == marrow.SlotAction.None
+            }
+        }
     }
 }

@@ -4383,6 +4383,11 @@ priv fn sync_frame_keys(mut core: RuntimeCore) {
     if right_now && !right_prev {
         core.mouse_right_clicked = true
     }
+    let mid_now: bool = (mbtns & 4u32) != 0u32
+    let mid_prev: bool = (core.prev_mouse_buttons & 4u32) != 0u32
+    if mid_now && !mid_prev {
+        core.mouse_middle_clicked = true
+    }
     core.prev_mouse_buttons = mbtns
     core.key_mods = core.frame.bytes[wire.HF_KEY_MODS_MASK] & 0x0Fu8
     let frame_scroll: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_SCROLL_DY)
@@ -5017,13 +5022,7 @@ priv fn rt_leave_dynamic_mod_context_cached_gen(
 // Focus can outlive a removed widget. Only the current HUD can own text input.
 @budget(max_heap_allocs: 0)
 priv fn rt_wants_text_input(ctx: ui.UiContext) -> bool {
-    if ctx.focused_id.is_empty() { return false }
-    for node in ctx.nodes {
-        if node.role is .Input {
-            if node.enabled && node.visible && node.id == ctx.focused_id { return true }
-        }
-    }
-    false
+    ui.has_focused_text_input(ctx)
 }
 
 priv fn ui_has_focused_input() -> bool needs { RtC } {
@@ -5571,6 +5570,8 @@ priv fn rt_finish_escape_press(
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
         core.mouse_clicked = false
         core.mouse_right_clicked = false
+        core.mouse_middle_clicked = false
+        core.typed_slot_actions.clear()
         rt_clear_consumed_escape_keys(mut core)
         rt_gl_aux_clear_agent_key(marrow.KEY_ESCAPE)
         return cancel_bit | extra_flags
@@ -5591,6 +5592,7 @@ priv fn rt_finish_escape_press(
             core.typed_chars.clear()
             core.typed_keys.clear()
             core.typed_keys_repeat_mask = 0u64
+            core.typed_slot_actions.clear()
             core.keys_tapped_frame = [0u64; 8]
             core.keys_tapped_tick = [0u64; 8]
         }
@@ -5854,6 +5856,13 @@ priv fn drain_agent_actions(
                     core.typed_keys.push(code)
                     if tk_idx < 64u64 {
                         core.typed_keys_repeat_mask = core.typed_keys_repeat_mask & (~(1u64 << tk_idx))
+                    }
+                }
+                if code < 512u32 && !live_input {
+                    let def_mask: u32 = ui.default_slot_action_mask_for_key(code)
+                    if def_mask != 0u32 {
+                        let sa_mods: u8 = rt_slot_action_event_mods(core, core.key_mods.to_u16(), code.to_i32())
+                        rt_push_slot_action_input(mut core, def_mask, sa_mods, false, false)
                     }
                 }
                 if code < 512u32 && rt_is_focused_typing_key(code) {
@@ -6429,6 +6438,8 @@ priv fn flush_bridge_outputs(
         core.hud_focus_slot = NO_ACTIVE_MOD_SLOT
         core.mouse_clicked = false
         core.mouse_right_clicked = false
+        core.mouse_middle_clicked = false
+        core.typed_slot_actions.clear()
     }
 
     if beam_draws.len() > 0u64 {
@@ -10787,6 +10798,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].prev_mouse_buttons = 0u32
     core_sl56[0u64].mouse_clicked = false
     core_sl56[0u64].mouse_right_clicked = false
+    core_sl56[0u64].mouse_middle_clicked = false
     rt_reset_agent_mouse_mirror()
     rt_reset_runtime_flags()
     write_right_excl_x(mut core_sl56[0u64], frame_addr, 0i32)
@@ -10795,6 +10807,7 @@ priv fn rt_init_with_loader_dyn(frame_addr: u64, gl_loader: u64) -> i32 needs {
     core_sl56[0u64].typed_chars.clear()
     core_sl56[0u64].typed_keys.clear()
     core_sl56[0u64].typed_keys_repeat_mask = 0u64
+    core_sl56[0u64].typed_slot_actions.clear()
     core_sl56[0u64].hud_popover_slots = [0u64; 16]
     core_sl56[0u64].hud_focus_slot = NO_ACTIVE_MOD_SLOT
     rt_reset_focused_capture_state(mut core_sl56[0u64])
@@ -11204,6 +11217,7 @@ pub fn rt_shutdown() needs { sys.SysC, RtC, std.sys.Fs } {
     core_sl59[0u64].typed_chars.clear()
     core_sl59[0u64].typed_keys.clear()
     core_sl59[0u64].typed_keys_repeat_mask = 0u64
+    core_sl59[0u64].typed_slot_actions.clear()
     core_sl59[0u64].agent.active_mods = 0u32
     core_sl59[0u64].agent.failed_mods = 0u32
     core_sl59[0u64].agent.host_synth_input = false
@@ -11621,8 +11635,10 @@ priv struct RtDispatchPre {
     pub input_escape_pressed: bool
     pub prev_mouse_clicked: bool
     pub prev_mouse_rclicked: bool
+    pub prev_mouse_mclicked: bool
     pub prev_typed_keys_len: u64
     pub prev_typed_chars_len: u64
+    pub prev_slot_actions_len: u64
     pub fb_ring_ns: u64
     pub fb_rebuild_ns: u64
     pub bh: u64
@@ -11644,8 +11660,10 @@ priv fn rt_dispatch_pre_core(
         input_escape_pressed: false,
         prev_mouse_clicked: false,
         prev_mouse_rclicked: false,
+        prev_mouse_mclicked: false,
         prev_typed_keys_len: 0u64,
         prev_typed_chars_len: 0u64,
+        prev_slot_actions_len: 0u64,
         fb_ring_ns: 0u64,
         fb_rebuild_ns: 0u64,
         bh: 0u64,
@@ -11710,8 +11728,10 @@ priv fn rt_dispatch_pre_core(
 
     let prev_mouse_clicked: bool = core.mouse_clicked
     let prev_mouse_rclicked: bool = core.mouse_right_clicked
+    let prev_mouse_mclicked: bool = core.mouse_middle_clicked
     let prev_typed_keys_len: u64 = core.typed_keys.len()
     let prev_typed_chars_len: u64 = core.typed_chars.len()
+    let prev_slot_actions_len: u64 = core.typed_slot_actions.len()
     if hook_bit == wire.HOOK_INPUT {
         core.pending_raw_events.clear()
     }
@@ -11970,8 +11990,10 @@ priv fn rt_dispatch_pre_core(
         input_escape_pressed: input_escape_pressed,
         prev_mouse_clicked: prev_mouse_clicked,
         prev_mouse_rclicked: prev_mouse_rclicked,
+        prev_mouse_mclicked: prev_mouse_mclicked,
         prev_typed_keys_len: prev_typed_keys_len,
         prev_typed_chars_len: prev_typed_chars_len,
+        prev_slot_actions_len: prev_slot_actions_len,
         fb_ring_ns: fb_ring_ns,
         fb_rebuild_ns: fb_rebuild_ns,
         bh: bh,
@@ -12399,12 +12421,17 @@ priv fn rt_dispatch_hud_pre(
     // POST /act click routes by semantic node id in agent, and GET /tree reports logical bounds.
     let mx: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_X)
     let my: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_MOUSE_Y)
-    let mdown: bool = (wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS) & 1u32) != 0u32
+    let frame_mbtns: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
+    let mdown: bool = (frame_mbtns & 1u32) != 0u32
+    let mrdown: bool = (frame_mbtns & 2u32) != 0u32
+    let mmdown: bool = (frame_mbtns & 4u32) != 0u32
     let mclicked: bool = core.mouse_clicked
     let mrclicked: bool = core.mouse_right_clicked
+    let mmclicked: bool = core.mouse_middle_clicked
     let sy: f32 = core.scroll_y
     core.mouse_clicked = false
     core.mouse_right_clicked = false
+    core.mouse_middle_clicked = false
     let vmouse_active: bool = false
     let vmouse_buttons: u32 = 0u32
     if rt_gl_aux_step_agent_mouse(mx, my) is .Some(vm) {
@@ -12413,8 +12440,11 @@ priv fn rt_dispatch_hud_pre(
         mx = vm.x
         my = vm.y
         mdown = vm.left_down
+        mrdown = (vm.buttons & 2u32) != 0u32
+        mmdown = (vm.buttons & 4u32) != 0u32
         mclicked = vm.left_clicked
         mrclicked = vm.right_clicked
+        mmclicked = vm.mid_clicked
     }
     let lmx: f32 = if std.f32.is_finite(mx) { mx / scale_f } else { 0.0f32 }
     let lmy: f32 = if std.f32.is_finite(my) { my / scale_f } else { 0.0f32 }
@@ -12444,13 +12474,18 @@ priv fn rt_dispatch_hud_pre(
         ui.begin_frame_logical(mut ctx_begin_sl66[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
         ui.clear_exclusions(mut ctx_begin_sl66[0u64])
         ui.reset_double_click(mut ctx_begin_sl66[0u64])
+        ui.reset_slot_drag(mut ctx_begin_sl66[0u64])
         rt_prune_stale_ctx_focus(mut ctx_begin_sl66[0u64], true)
         let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
         ui.set_frame_time_ms(mut ctx_begin_sl66[0u64], wall_time_ns / 1_000_000u64)
+        ui.set_right_down(mut ctx_begin_sl66[0u64], mrdown)
         ui.set_right_click(mut ctx_begin_sl66[0u64], mrclicked)
+        ui.set_middle_down(mut ctx_begin_sl66[0u64], mmdown)
+        ui.set_middle_click(mut ctx_begin_sl66[0u64], mmclicked)
         ui.set_shift_down(mut ctx_begin_sl66[0u64], shift_down)
         ctx_begin_sl66[0u64].last_uploaded_bytes_48 = 0u64
         rt_box_put<ui.UiContext>(uh, move ctx_begin_bx66)
+        core.typed_slot_actions.clear()
         write_right_excl_x(mut core, frame_addr, 0i32)
         rt_sync_bridge_pose_and_screen(core, true)
         core.tooltip_lines_wire.clear()
@@ -12503,12 +12538,31 @@ priv fn rt_dispatch_hud_pre(
         rt_gl_aux_stage_missing_icons(core, mut ctx_begin_sl68[0u64])
     }
     core.tooltip_lines_wire.clear()
+    let ext_text_focused: bool = false
+    let virt_carried_count: i64 = 0i64
+    let virt_carried_key: u64 = 0u64
+    let virt_carried_eq: u64 = 0u64
     if bh != 0u64 {
         let b_vm_pre_bx: std.Box<HostBridge> = rt_box_take<HostBridge>(bh)
         let b_vm_pre_sl: [HostBridge] = std.Box.view_of_mut<HostBridge>(mut b_vm_pre_bx)
         rt_hud_clear_tooltip_lines(mut b_vm_pre_sl[0u64].hud)
         let _tt_sync: u32 = rt_sync_hud_mirror_from_bridge(mut b_vm_pre_sl[0u64])
+        if hud_screen_open && !rt_bridge_has_marrow_screen(b_vm_pre_sl[0u64]) {
+            let _mm_sync: u32 = rt_sync_menu_mirror_from_bridge(mut b_vm_pre_sl[0u64])
+        }
         rt_virt_menu_begin_hud(mut b_vm_pre_sl[0u64], mut ctx_begin_sl68[0u64])
+        if b_vm_pre_sl[0u64].menu.info.is_some() {
+            if b_vm_pre_sl[0u64].menu.screen_info is .Some(vsi) {
+                ext_text_focused = marrow.menu_screen_text_focused(vsi)
+            }
+        }
+        if ctx_begin_sl68[0u64].publish_screen_slots && b_vm_pre_sl[0u64].menu.virt.carried.amount > 0i64 {
+            virt_carried_count = b_vm_pre_sl[0u64].menu.virt.carried.amount
+            virt_carried_key = b_vm_pre_sl[0u64].menu.virt.carried.key.bits
+            if b_vm_pre_sl[0u64].menu.virt.screen_info is .Some(msi) {
+                virt_carried_eq = msi.carried_eq_id
+            }
+        }
         rt_box_put<HostBridge>(bh, move b_vm_pre_bx)
     }
     let any_screen_open: bool = hud_screen_open || rt_bridge_screen_open(bh) || rt_has_open_marrow_panel(core)
@@ -12516,19 +12570,36 @@ priv fn rt_dispatch_hud_pre(
         ui.clear_focus(mut ctx_begin_sl68[0u64])
     }
     ui.begin_frame_logical(mut ctx_begin_sl68[0u64], log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
-    // Gate non-text Tab/Enter/Space navigation to open screens so in-world Tab/Space never triggers HUD chips.
+    // Gate non-text Tab/Enter/Space navigation and slot shortcuts to open screens so in-world keys never trigger HUD widgets.
     ui.set_focus_nav_enabled(mut ctx_begin_sl68[0u64], any_screen_open && !builtin_open_before)
     if hud_hidden || hud_screen_closed {
         ui.clear_exclusions(mut ctx_begin_sl68[0u64])
         ui.reset_double_click(mut ctx_begin_sl68[0u64])
+        ui.reset_slot_drag(mut ctx_begin_sl68[0u64])
     } else if builtin_open_before {
         ui.clear_exclusions(mut ctx_begin_sl68[0u64])
+        ui.reset_slot_drag(mut ctx_begin_sl68[0u64])
     }
     let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
     ui.set_frame_time_ms(mut ctx_begin_sl68[0u64], wall_time_ns / 1_000_000u64)
+    ui.set_right_down(mut ctx_begin_sl68[0u64], mrdown)
     ui.set_right_click(mut ctx_begin_sl68[0u64], mrclicked)
+    ui.set_middle_down(mut ctx_begin_sl68[0u64], mmdown)
+    ui.set_middle_click(mut ctx_begin_sl68[0u64], mmclicked)
     ui.set_shift_down(mut ctx_begin_sl68[0u64], shift_down)
     ui.set_input_ext(mut ctx_begin_sl68[0u64], 0.0f32, ctrl_down, alt_down)
+    ui.set_external_text_focused(mut ctx_begin_sl68[0u64], ext_text_focused)
+    ui.set_slot_action_map(mut ctx_begin_sl68[0u64], true)
+    if ctx_begin_sl68[0u64].publish_screen_slots && !builtin_open_before {
+        if virt_carried_count > 0i64 {
+            ui.set_slot_carried(mut ctx_begin_sl68[0u64], virt_carried_count, virt_carried_key, virt_carried_eq)
+        } else {
+            let cc: RtInvSlot = rt_inv_core_carried(core)
+            if cc.amount > 0i32 && cc.item_key != 0u64 {
+                ui.set_slot_carried(mut ctx_begin_sl68[0u64], cc.amount.to_i64(), cc.item_key, 0u64)
+            }
+        }
+    }
     if !builtin_open_before {
         let tci: u64 = 0u64
         while tci < core.typed_chars.len() {
@@ -12541,7 +12612,14 @@ priv fn rt_dispatch_hud_pre(
             ui.push_key_input_ex(mut ctx_begin_sl68[0u64], core.typed_keys[tki], is_rep)
             tki += 1u64
         }
+        let sai: u64 = 0u64
+        while sai < core.typed_slot_actions.len() {
+            let sa: RtSlotActionInput = core.typed_slot_actions[sai]
+            ui.push_slot_action_input_ex(mut ctx_begin_sl68[0u64], sa.action_mask, sa.mods, sa.is_repeat, sa.is_mouse)
+            sai += 1u64
+        }
     }
+    core.typed_slot_actions.clear()
     rt_box_put<ui.UiContext>(uh, move ctx_begin_bx68)
 
     sync_bridge_from_core(mut core, false, true, frame_addr)
@@ -12788,8 +12866,10 @@ priv fn rt_dispatch_input_boxed(
     input_escape_pressed: bool,
     prev_mouse_clicked: bool,
     prev_mouse_rclicked: bool,
+    prev_mouse_mclicked: bool,
     prev_typed_keys_len: u64,
     prev_typed_chars_len: u64,
+    prev_slot_actions_len: u64,
 ) -> u32 needs { sys.SysC, RtC, std.sys.Clock, LoaderDyn } {
     let (pre_flags, handled_esc, run_dyn, drawer_open_before, focused_typing, marrow_screen_before, screen_owner_before, shown_after):
         (u32, bool, bool, bool, bool, bool, u32, u32) = {
@@ -12859,6 +12939,7 @@ priv fn rt_dispatch_input_boxed(
                         if rev.kind == marrow.RAW_INPUT_MOUSE_BTN && rev.action == marrow.RAW_INPUT_ACTION_PRESS {
                             if rev.code == 0i32 { core_sl[0u64].mouse_clicked = prev_mouse_clicked }
                             if rev.code == 1i32 { core_sl[0u64].mouse_right_clicked = prev_mouse_rclicked }
+                            if rev.code == 2i32 { core_sl[0u64].mouse_middle_clicked = prev_mouse_mclicked }
                         }
                         ri += 1u64
                     }
@@ -12873,6 +12954,29 @@ priv fn rt_dispatch_input_boxed(
                     core_sl[0u64].typed_keys_repeat_mask = 0u64
                 } else if prev_typed_keys_len < 64u64 {
                     core_sl[0u64].typed_keys_repeat_mask = core_sl[0u64].typed_keys_repeat_mask & ((1u64 << prev_typed_keys_len) - 1u64)
+                }
+                let sa_empty: RtSlotActionInput = RtSlotActionInput {
+                    action_mask: 0u32, mods: 0u8, is_repeat: false, is_mouse: false,
+                }
+                if raw_cancelled {
+                    while core_sl[0u64].typed_slot_actions.len() > prev_slot_actions_len {
+                        let _ = try { core_sl[0u64].typed_slot_actions.pop()? } catch { NotFound { .. } => sa_empty }
+                    }
+                } else if core_sl[0u64].typed_slot_actions.len() > prev_slot_actions_len {
+                    let sa_n: u64 = core_sl[0u64].typed_slot_actions.len()
+                    let sa_w: u64 = prev_slot_actions_len
+                    let sa_r: u64 = prev_slot_actions_len
+                    while sa_r < sa_n {
+                        let cur_sa: RtSlotActionInput = core_sl[0u64].typed_slot_actions[sa_r]
+                        if cur_sa.is_mouse {
+                            core_sl[0u64].typed_slot_actions[sa_w] = cur_sa
+                            sa_w += 1u64
+                        }
+                        sa_r += 1u64
+                    }
+                    while core_sl[0u64].typed_slot_actions.len() > sa_w {
+                        let _ = try { core_sl[0u64].typed_slot_actions.pop()? } catch { NotFound { .. } => sa_empty }
+                    }
                 }
             }
         }
@@ -13010,6 +13114,7 @@ priv fn rt_dispatch_post_core(
         core.typed_chars.clear()
         core.typed_keys.clear()
         core.typed_keys_repeat_mask = 0u64
+        core.typed_slot_actions.clear()
         core.scroll_y = 0.0f32
     }
 
@@ -13459,6 +13564,7 @@ priv fn rt_dispatch_boxed(
                     if e.kind == marrow.SCREEN_MOUSE_PRESS_PRE {
                         if e.button == 0i32 { core_sl[0u64].mouse_clicked = false }
                         if e.button == 1i32 { core_sl[0u64].mouse_right_clicked = false }
+                        if e.button == 2i32 { core_sl[0u64].mouse_middle_clicked = false }
                     }
                 }
             }
@@ -13638,7 +13744,8 @@ priv fn rt_dispatch_boxed(
     } else if hook_bit == wire.HOOK_INPUT {
         out_flags = out_flags | rt_dispatch_input_boxed(
             ch, domain, bh, frame_addr, pre.input_is_typing_event, pre.input_escape_pressed,
-            pre.prev_mouse_clicked, pre.prev_mouse_rclicked, pre.prev_typed_keys_len, pre.prev_typed_chars_len,
+            pre.prev_mouse_clicked, pre.prev_mouse_rclicked, pre.prev_mouse_mclicked,
+            pre.prev_typed_keys_len, pre.prev_typed_chars_len, pre.prev_slot_actions_len,
         )
         dyn_dispatched = true
     } else if hook_bit == wire.HOOK_FRAME_END {

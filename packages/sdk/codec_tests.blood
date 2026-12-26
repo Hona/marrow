@@ -746,6 +746,18 @@ test "slot actions, widget roles and layers keep their wire tags" {
             { src, mut out => decode_slot_action(src) is .Some(v) && encode_slot_action(mut out, v) },
         )
     }
+    let extra_actions: [(SlotAction, str); 3] = [
+        (SlotAction.HotbarSwap { bar_slot: 40u8 }, "06280000"),
+        (SlotAction.Drop { full_stack: false }, "07000000"),
+        (SlotAction.QuickCraft { drag_mode: 3u8, slot_count: 255u8 }, "0a03ff00"),
+    ]
+    for (action, layout) in extra_actions {
+        check_fixed(
+            layout,
+            { mut out => encode_slot_action(mut out, action) },
+            { src, mut out => decode_slot_action(src) is .Some(v) && encode_slot_action(mut out, v) },
+        )
+    }
     assert decode_slot_action([11u8, 0u8, 0u8, 0u8]).is_none()
 
     let roles: [UiRole; 12] = [

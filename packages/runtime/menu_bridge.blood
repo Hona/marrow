@@ -1623,10 +1623,12 @@ pub fn rt_virt_menu_begin_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
             b.menu.virt.meta_owner_hash = sowner_hash
         }
         ui.clear_synth_slot_actions(mut ctx)
+        ui.reset_slot_drag(mut ctx)
         b.menu.virt.needs_ui_clear = false
         b.menu.virt.dropped_mod_slots = [0u64; 16]
     } else if b.menu.virt.needs_ui_clear {
         ui.clear_synth_slot_actions(mut ctx)
+        ui.reset_slot_drag(mut ctx)
         b.menu.virt.needs_ui_clear = false
         b.menu.virt.dropped_mod_slots = [0u64; 16]
     } else if rt_slot_mask_any(b.menu.virt.dropped_mod_slots) {
@@ -1887,7 +1889,8 @@ pub fn rt_virt_menu_end_hud(mut b: HostBridge, mut ctx: ui.UiContext) {
         hovered_slot: hovered_idx,
         focused_slot: -1i32,
         flags: marrow.MENU_SCREEN_FLAG_MARROW_SCREEN
-            | marrow.marrow_screen_menu_flags(b.screen_meta.active_screen_flags.to_u32(), false, frame_meta),
+            | marrow.marrow_screen_menu_flags(b.screen_meta.active_screen_flags.to_u32(), false, frame_meta)
+            | ui.slot_drag_menu_flags(ctx, owner_hash),
         carried_eq_id: ceq,
         carried_max_stack: if carried_non_empty { 64u32 } else { 0u32 },
         carried_flags: 0u32,

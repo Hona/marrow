@@ -1586,6 +1586,7 @@ priv fn wb_close_screen_in_draw(
     core.typed_chars.clear()
     core.typed_keys.clear()
     core.typed_keys_repeat_mask = 0u64
+    core.typed_slot_actions.clear()
     core.keys_tapped_frame = [0u64; 8]
     core.keys_tapped_tick = [0u64; 8]
     // Ensure HOOK_HUD_2D emits OUT_GRAB_CURSOR even when closed on its first rendered frame.

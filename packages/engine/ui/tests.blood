@@ -1797,3 +1797,520 @@ test "slot_ex excludes Popover, Drag, Tooltip, and non-owner slots from frame_sl
     assert o_ev.action == marrow.SlotAction.None
     assert m_ev.action == marrow.SlotAction.QuickMove
 }
+
+priv fn ut_item(id: str, count: u32) -> marrow.ItemView {
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.id = id.clone()
+    iv.count = count
+    iv
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ut_slot_action_helpers_zero_alloc(mut ctx: UiContext) -> bool {
+    let want_mask: u32 = (1u32 << marrow.ACTION_HOTBAR_1)
+        | (1u32 << marrow.ACTION_HOTBAR_2)
+        | (1u32 << marrow.ACTION_HOTBAR_3)
+        | (1u32 << marrow.ACTION_HOTBAR_4)
+        | (1u32 << marrow.ACTION_HOTBAR_5)
+        | (1u32 << marrow.ACTION_HOTBAR_6)
+        | (1u32 << marrow.ACTION_HOTBAR_7)
+        | (1u32 << marrow.ACTION_HOTBAR_8)
+        | (1u32 << marrow.ACTION_HOTBAR_9)
+        | (1u32 << marrow.ACTION_DROP)
+        | (1u32 << marrow.ACTION_SWAP_HANDS)
+    if SLOT_ACTION_INPUT_MASK != want_mask {
+        return false
+    }
+    if default_slot_action_mask_for_key(marrow.KEY_1) != (1u32 << marrow.ACTION_HOTBAR_1) { return false }
+    if default_slot_action_mask_for_key(marrow.KEY_9) != (1u32 << marrow.ACTION_HOTBAR_9) { return false }
+    if default_slot_action_mask_for_key(marrow.KEY_F) != (1u32 << marrow.ACTION_SWAP_HANDS) { return false }
+    if default_slot_action_mask_for_key(marrow.KEY_Q) != (1u32 << marrow.ACTION_DROP) { return false }
+    if default_slot_action_mask_for_key(marrow.KEY_0) != 0u32 { return false }
+    set_right_down(mut ctx, true)
+    set_middle_down(mut ctx, true)
+    set_middle_click(mut ctx, true)
+    set_middle_released(mut ctx, false)
+    set_external_text_focused(mut ctx, false)
+    set_slot_action_map(mut ctx, true)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_DROP, marrow.MOD_CTRL, false)
+    clear_slot_action_inputs(mut ctx)
+    set_slot_carried(mut ctx, 8i64, 123u64, 456u64)
+    settle_slot_drag(mut ctx)
+    let buf: [u32; 4] = [0u32; 4]
+    if copy_drag_slots(ctx, mut buf) != 0u32 { return false }
+    if drag_slots_len(ctx) != 0u64 { return false }
+    if slot_drag_menu_flags(ctx, 0u64) != 0u32 { return false }
+    if has_focused_text_input(ctx) { return false }
+    reset_slot_drag(mut ctx)
+    true
+}
+
+test "slot_ex default fallback keys, modifiers, repeat, layers, and middle click" {
+    let ctx: UiContext = UiContext.new()
+    assert ut_slot_action_helpers_zero_alloc(mut ctx)
+    let r: marrow.Rect = marrow.rect(40.0f32, 40.0f32, 18.0f32, 18.0f32)
+    let wheat: marrow.ItemView = ut_item("minecraft:wheat", 16u32)
+
+    // KEY_1..=KEY_9 swap hotbar 0..=8 on both occupied and empty hovered slots.
+    let i: u32 = 0u32
+    while i < 9u32 {
+        begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+        push_key_input(mut ctx, marrow.KEY_1 + i)
+        let st: marrow.ItemView = if (i & 1u32) == 0u32 { marrow.item_view_clone(wheat) } else { marrow.item_view_empty() }
+        let ev: SlotExEvent = slot_ex(mut ctx, "s0", st, r, 0u8)
+        assert ev.action == marrow.SlotAction.HotbarSwap { bar_slot: i.to_u8() }
+        assert ctx.key_count == 0u8
+        i += 1u32
+    }
+
+    // KEY_F swaps offhand (bar_slot = 40), including on SLOT_FLAG_NO_FRAME.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_F)
+    let ef: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, marrow.SLOT_FLAG_NO_FRAME)
+    assert ef.action == marrow.SlotAction.HotbarSwap { bar_slot: 40u8 }
+
+    // KEY_Q drops 1 on occupied slot, Ctrl+Q drops full stack, empty slot returns None.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_Q)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.Drop { full_stack: false }
+    // Overlapping slot in the same frame does not consume the already-handled key.
+    assert slot_ex(mut ctx, "s0_dup", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, marrow.KEY_Q)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.Drop { full_stack: true }
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_Q)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r, 0u8).action == marrow.SlotAction.None
+
+    // Auto-repeat: plain Q repeats (drops 1), while 1, F, and Ctrl+Q ignore repeat.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    push_key_input_ex(mut ctx, marrow.KEY_Q, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.Drop { full_stack: false }
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input_ex(mut ctx, marrow.KEY_Q, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    push_key_input_ex(mut ctx, marrow.KEY_1, true)
+    push_key_input_ex(mut ctx, marrow.KEY_F, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    // Ctrl+F and Alt+1 do not trigger swaps and stay in key_queue; unhovered slot leaves key_queue intact.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, true, false)
+    push_key_input(mut ctx, marrow.KEY_F)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    assert ctx.key_count == 1u8 && ctx.key_queue[0u64] == marrow.KEY_F
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_input_ext(mut ctx, 0.0f32, false, true)
+    push_key_input(mut ctx, marrow.KEY_1)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    assert ctx.key_count == 1u8
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 5.0f32, 5.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_2)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    assert ctx.key_count == 1u8
+
+    // In-world (focus_nav_enabled == false) and Drag/Tooltip layers suppress slot shortcuts.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_focus_nav_enabled(mut ctx, false)
+    push_key_input(mut ctx, marrow.KEY_1)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_1)
+    set_middle_click(mut ctx, true)
+    push_ui_layer(mut ctx, marrow.UiLayer.Drag)
+    assert slot_ex(mut ctx, "s_drag", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    pop_layer(mut ctx)
+    push_ui_layer(mut ctx, marrow.UiLayer.Tooltip)
+    assert slot_ex(mut ctx, "s_tip", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    pop_layer(mut ctx)
+
+    // Middle click emits Clone (occupied, empty, and NO_FRAME) and disarms double-click.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 1000u64)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 1050u64)
+    set_middle_click(mut ctx, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.Clone
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 1100u64)
+    let after_mid: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r, 0u8)
+    assert !after_mid.double_clicked && after_mid.action == marrow.SlotAction.PickupAll
+
+    // Key shortcut also disarms double-click.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 1150u64)
+    push_key_input(mut ctx, marrow.KEY_3)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 2u8 }
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 1200u64)
+    let after_key: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r, 0u8)
+    assert !after_key.double_clicked && after_key.action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, false, false, 0.0f32)
+    set_middle_click(mut ctx, true)
+    assert slot_ex(mut ctx, "s_nf", marrow.item_view_empty(), r, marrow.SLOT_FLAG_NO_FRAME).action == marrow.SlotAction.Clone
+}
+
+test "slot_ex authoritative ACTION_* bindings and text-focus suppression" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.rect(40.0f32, 60.0f32, 18.0f32, 18.0f32)
+    let box_r: marrow.Rect = marrow.rect(40.0f32, 10.0f32, 120.0f32, 18.0f32)
+    let wheat: marrow.ItemView = ut_item("minecraft:wheat", 16u32)
+
+    // With authoritative action map, unbound default keys 1/F/Q do NOT fire.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    set_slot_action_map(mut ctx, true)
+    push_key_input(mut ctx, marrow.KEY_1)
+    push_key_input(mut ctx, marrow.KEY_F)
+    push_key_input(mut ctx, marrow.KEY_Q)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    // Rebound key: KEY_1 carrying ACTION_DROP drops instead of swapping hotbar 0.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_1)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_DROP, marrow.MOD_CTRL, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.Drop { full_stack: true }
+
+    // Rebound swap-hands and hotbar 9 via ACTION_* (including mouse button overriding Clone when cursor empty).
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    set_middle_click(mut ctx, true)
+    push_slot_action_input_ex(mut ctx, 1u32 << marrow.ACTION_SWAP_HANDS, 0u8, false, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 40u8 }
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    push_slot_action_input_ex(mut ctx, 1u32 << marrow.ACTION_HOTBAR_9, 0u8, false, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 8u8 }
+
+    // Carrying a stack suppresses HotbarSwap and Drop (matching vanilla AbstractContainerScreen).
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, ut_item("minecraft:wheat", 4u32))
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_HOTBAR_1, 0u8, false)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_DROP, 0u8, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    // Focus an editable text field on frame 1.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 18.0f32, true, true, 0.0f32)
+    let tf1: TextFieldEvent = draw_text_field(mut ctx, "search", box_r, "", 64u32)
+    assert tf1.focused
+
+    // Frame 2: slot_ex drawn BEFORE the still-focused text field suppresses both ACTION_* and default keys.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_HOTBAR_1, 0u8, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    let _tf2: TextFieldEvent = draw_text_field(mut ctx, "search", box_r, "", 64u32)
+
+    // Frame 3: slot_ex drawn AFTER the focused text field also suppresses default keys without eating key_queue.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_Q)
+    let _tf3: TextFieldEvent = draw_text_field(mut ctx, "search", box_r, "", 64u32)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+    assert ctx.key_count == 1u8
+
+    // Frame 4: switching the same text field to EDIT_FLAG_READ_ONLY before slot_ex stops suppressing.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_HOTBAR_2, 0u8, false)
+    let _tf_ro: TextFieldEvent = draw_text_field_flags(mut ctx, "search", box_r, "", 64u32, false, marrow.EDIT_FLAG_READ_ONLY)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 1u8 }
+
+    // Frame 5: re-focus editable text field, then clear_focus immediately restores slot shortcuts.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 18.0f32, true, true, 0.0f32)
+    assert draw_text_field(mut ctx, "search", box_r, "", 64u32).focused
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    clear_focus(mut ctx)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_HOTBAR_4, 0u8, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 3u8 }
+
+    // Focused non-text button does not suppress slot shortcuts.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    let _btn = sense(mut ctx, "ok", marrow.UiRole.Button, "OK", box_r)
+    ctx.focused_id = ctx.nodes[ctx.nodes.len() - 1u64].id.clone()
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_HOTBAR_5, 0u8, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 4u8 }
+
+    // External (vanilla EditBox) text focus suppresses keyboard shortcuts, not middle click or mouse-bound actions.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    set_external_text_focused(mut ctx, true)
+    push_slot_action_input(mut ctx, 1u32 << marrow.ACTION_DROP, 0u8, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.None
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    set_external_text_focused(mut ctx, true)
+    set_middle_click(mut ctx, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.Clone
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 68.0f32, false, false, 0.0f32)
+    set_external_text_focused(mut ctx, true)
+    push_slot_action_input_ex(mut ctx, 1u32 << marrow.ACTION_HOTBAR_6, 0u8, false, true)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(wheat), r, 0u8).action == marrow.SlotAction.HotbarSwap { bar_slot: 5u8 }
+}
+
+test "slot_ex QuickCraft drag splitting, single-click deferral, double-click, and cancel" {
+    let ctx: UiContext = UiContext.new()
+    let r0: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let r1: marrow.Rect = marrow.rect(30.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let r2: marrow.Rect = marrow.rect(50.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let r3: marrow.Rect = marrow.rect(70.0f32, 20.0f32, 18.0f32, 18.0f32)
+    let carried: marrow.ItemView = ut_item("minecraft:wheat", 12u32)
+    let same_item: marrow.ItemView = ut_item("minecraft:wheat", 3u32)
+    let dirt: marrow.ItemView = ut_item("minecraft:dirt", 5u32)
+    let ds: [u32; 8] = [0u32; 8]
+
+    // 1. Left drag right-to-left (s2 -> s0 -> s2 revisit -> s3 matching), skipping other mod & popover.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 1000u64)
+    set_owner_mod(mut ctx, "other")
+    let _o0 = slot_ex(mut ctx, "hud", marrow.item_view_empty(), marrow.rect(200.0f32, 10.0f32, 18.0f32, 18.0f32), 0u8)
+    set_owner_mod(mut ctx, "trough")
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8).action == marrow.SlotAction.None
+    let p_s2: SlotExEvent = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    assert p_s2.action == marrow.SlotAction.None && !p_s2.clicked
+    assert slot_ex(mut ctx, "s3", marrow.item_view_clone(same_item), r3, 0u8).action == marrow.SlotAction.None
+    assert drag_slots_len(ctx) == 0u64
+    let trough_hash: u64 = std.hash.xxh64("trough", 0u64)
+    assert slot_drag_menu_flags(ctx, trough_hash) == marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING
+    assert slot_drag_menu_flags(ctx, std.hash.xxh64("other", 0u64)) == 0u32
+
+    // Drag over incompatible dirt slot s1: skipped.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, true, false, 0.0f32)
+    set_owner_mod(mut ctx, "trough")
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s3", marrow.item_view_clone(same_item), r3, 0u8).action == marrow.SlotAction.None
+    assert drag_slots_len(ctx) == 0u64
+
+    // Drag over s0: now 2 slots [2, 0]; overlay quad is emitted on visited slot s2.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, false, 0.0f32)
+    set_owner_mod(mut ctx, "trough")
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8).action == marrow.SlotAction.None
+    let before_s2: u64 = ctx.layer_base.len()
+    assert slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8).action == marrow.SlotAction.None
+    let s2_bytes: u64 = ctx.layer_base.len() - before_s2
+    assert slot_ex(mut ctx, "s3", marrow.item_view_clone(same_item), r3, 0u8).action == marrow.SlotAction.None
+    assert copy_drag_slots(ctx, mut ds) == 2u32 && ds[0u64] == 2u32 && ds[1u64] == 0u32
+
+    // Drag over s3 (same item) and revisit s2 (deduplicated).
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 78.0f32, 28.0f32, true, false, 0.0f32)
+    set_owner_mod(mut ctx, "trough")
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    let _ = slot_ex(mut ctx, "s3", marrow.item_view_clone(same_item), r3, 0u8)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, true, false, 0.0f32)
+    set_owner_mod(mut ctx, "trough")
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    let _ = slot_ex(mut ctx, "s3", marrow.item_view_clone(same_item), r3, 0u8)
+    assert copy_drag_slots(ctx, mut ds) == 3u32 && ds[0u64] == 2u32 && ds[1u64] == 0u32 && ds[2u64] == 3u32
+
+    // Release outside all slots: emitted ONCE on first drawn visited slot (s0), drag_slots kept for frame.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 200.0f32, 150.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 1080u64)
+    set_owner_mod(mut ctx, "trough")
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let rel0: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let rel1: SlotExEvent = slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8)
+    let before_s2_idle: u64 = ctx.layer_base.len()
+    let rel2: SlotExEvent = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    let s2_idle_bytes: u64 = ctx.layer_base.len() - before_s2_idle
+    let rel3: SlotExEvent = slot_ex(mut ctx, "s3", marrow.item_view_clone(same_item), r3, 0u8)
+    assert rel0.action == marrow.SlotAction.QuickCraft { drag_mode: 1u8, slot_count: 3u8 }
+    assert rel1.action == marrow.SlotAction.None
+    assert rel2.action == marrow.SlotAction.None
+    assert rel3.action == marrow.SlotAction.None
+    assert s2_bytes > s2_idle_bytes
+    assert copy_drag_slots(ctx, mut ds) == 3u32 && ds[0u64] == 2u32 && ds[1u64] == 0u32 && ds[2u64] == 3u32
+    assert slot_drag_menu_flags(ctx, trough_hash) == 0u32
+
+    // Next frame clears drag_slots and drag disarmed double-click on s2.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 1120u64)
+    set_owner_mod(mut ctx, "trough")
+    assert drag_slots_len(ctx) == 0u64
+    let post_drag: SlotExEvent = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    assert !post_drag.double_clicked && post_drag.action == marrow.SlotAction.PickupAll
+
+    // 2. Right drag (drag_mode = 2) capped at carried_count (2) when dragging across 3 slots.
+    let two: marrow.ItemView = ut_item("minecraft:wheat", 2u32)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, true)
+    set_right_click(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(two))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    assert slot_drag_menu_flags(ctx, 0u64) == (marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING | marrow.MENU_SCREEN_FLAG_QUICK_CRAFT_RMB)
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(two))
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(two))
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, false)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(two))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.QuickCraft { drag_mode: 2u8, slot_count: 2u8 }
+    assert slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8).action == marrow.SlotAction.None
+    assert copy_drag_slots(ctx, mut ds) == 2u32 && ds[0u64] == 0u32 && ds[1u64] == 1u32
+
+    // 3. Middle drag (drag_mode = 3) with carried_count == 1 is NOT capped at 1; left/right with 1 fire immediately.
+    let one: marrow.ItemView = ut_item("minecraft:wheat", 1u32)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(one))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_middle_down(mut ctx, true)
+    set_middle_click(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(one))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+    assert slot_drag_menu_flags(ctx, 0u64) == (marrow.MENU_SCREEN_FLAG_QUICK_CRAFTING | marrow.MENU_SCREEN_FLAG_QUICK_CRAFT_MMB)
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, false, false, 0.0f32)
+    set_middle_down(mut ctx, true)
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, false, false, 0.0f32)
+    set_middle_down(mut ctx, true)
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    let _ = slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8)
+    let _ = slot_ex(mut ctx, "s2", marrow.item_view_empty(), r2, 0u8)
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 58.0f32, 28.0f32, false, false, 0.0f32)
+    set_middle_down(mut ctx, false)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.QuickCraft { drag_mode: 3u8, slot_count: 3u8 }
+
+    // 4. Single-slot press+release while carrying emits PickupAll / PickupHalf / Clone on release (not PlaceAll/PlaceOne).
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let sc_l: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    assert sc_l.clicked && sc_l.action == marrow.SlotAction.PickupAll && drag_slots_len(ctx) == 0u64
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, true)
+    set_right_click(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, false)
+    let sc_r: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    assert sc_r.right_clicked && sc_r.action == marrow.SlotAction.PickupHalf
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_middle_down(mut ctx, true)
+    set_middle_click(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.Clone
+
+    // Single-frame tap (clicked && !down), shift-click, output/read-only/ghost, and incompatible swap fire immediately.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_shift_down(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.QuickMove
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s_out", marrow.item_view_empty(), r0, marrow.SLOT_FLAG_OUTPUT).action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s_ro", marrow.item_view_empty(), r0, marrow.SLOT_FLAG_READ_ONLY).action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s_gh", marrow.item_view_empty(), r0, marrow.SLOT_FLAG_GHOST).action == marrow.SlotAction.PickupAll
+
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s1", marrow.item_view_clone(dirt), r1, 0u8).action == marrow.SlotAction.PickupAll
+
+    // 5. Double-click gather while carrying after click 1 fires PickupAllMatching immediately (not deferred).
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 5000u64)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_clone(carried), r0, 0u8).action == marrow.SlotAction.PickupAll
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_frame_time_ms(mut ctx, 5050u64)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_frame_time_ms(mut ctx, 5120u64)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let dc: SlotExEvent = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    assert dc.double_clicked && dc.action == marrow.SlotAction.PickupAllMatching
+
+    // 6. Cancel paths: second button press, explicit empty carried, and undrawn release frame.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, true, false, 0.0f32)
+    set_right_click(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8).action == marrow.SlotAction.None
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, false, false, 0.0f32)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+
+    // Explicit empty carried cancels mid-drag.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, true, true, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 38.0f32, 28.0f32, true, false, 0.0f32)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_empty())
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+    assert slot_ex(mut ctx, "s1", marrow.item_view_empty(), r1, 0u8).action == marrow.SlotAction.None
+    assert slot_drag_menu_flags(ctx, 0u64) == 0u32
+
+    // Undrawn release frame clears drag cleanly on the next frame.
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    set_right_down(mut ctx, true)
+    set_right_click(mut ctx, true)
+    set_screen_menu_meta(mut ctx, 0u32, marrow.item_view_clone(carried))
+    let _ = slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 18.0f32, 28.0f32, false, false, 0.0f32)
+    assert slot_ex(mut ctx, "s0", marrow.item_view_empty(), r0, 0u8).action == marrow.SlotAction.None
+}
