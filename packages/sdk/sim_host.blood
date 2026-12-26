@@ -6081,8 +6081,11 @@ pub fn sim_set_entity_custom_name(
 
 /// Sets the simulated `ENTITY_FLAG_*` bitmask returned in `EntityInfo.flags` by
 /// `WorldRead.entity_get` for `entity` (for example `ENTITY_FLAG_HOSTILE`, `ENTITY_FLAG_TAMED`,
-/// `ENTITY_FLAG_SNEAKING`, `ENTITY_FLAG_JUMPING`, or `ENTITY_FLAG_DEAD`). Pass `0` to clear all flags (`SimPlayer`
-/// backing entities still report `ENTITY_FLAG_PLAYER` in `WorldRead.entity_get`). Ignores null,
+/// `ENTITY_FLAG_SNEAKING`, `ENTITY_FLAG_JUMPING`, `ENTITY_FLAG_DEAD`,
+/// `ENTITY_FLAG_INVISIBLE_TO_LOCAL`, or `ENTITY_FLAG_NAME_TAG_HIDDEN`). Pass `0` to clear all flags
+/// (`SimPlayer` backing entities still report `ENTITY_FLAG_PLAYER` in `WorldRead.entity_get`;
+/// client-only visibility bits are masked to `0` when `SVC_BIT_UI` is cleared on
+/// `SimState.host_caps_mask`). Ignores null,
 /// unknown, and despawned entities; flags reset to `0` when a despawned slot is reused.
 @budget(max_heap_allocs: 0)
 pub fn sim_set_entity_flags(
@@ -6265,7 +6268,9 @@ pub fn sim_entity_item_details_locked(st: SimState, entity: ai.EntityId, hand: u
 /// Returns the simulated `EntityInfo` of `entity`, or `.None` when it is null or not alive. The type
 /// hash comes from `sim_add_entity` or `sim_register_def` under `content.TBL_ENTITY`, and `flags`
 /// reflects `sim_set_entity_flags` (`0` by default for non-players; `SimPlayer` backing entities
-/// always include `ENTITY_FLAG_PLAYER`). Also resolves `player_entity(player_id)` to the matching
+/// always include `ENTITY_FLAG_PLAYER`; `ENTITY_FLAG_INVISIBLE_TO_LOCAL` and
+/// `ENTITY_FLAG_NAME_TAG_HIDDEN` are masked to `0` when `SVC_BIT_UI` is absent from
+/// `st.host_caps_mask`). Also resolves `player_entity(player_id)` to the matching
 /// `SimPlayer`'s backing entity and an active `SPAWN_KIND_FINALIZE` `spawn_event_entity_id(ev)` to
 /// its backing non-player entity.
 @budget(max_heap_allocs: 0)
@@ -6286,6 +6291,9 @@ pub fn sim_entity_get_locked(st: SimState, entity: ai.EntityId) -> Option<Entity
         st.entities.flags[i] | ENTITY_FLAG_PLAYER
     } else {
         st.entities.flags[i]
+    }
+    if (st.host_caps_mask & abi_vtable.SVC_BIT_UI) == 0u64 {
+        flags = flags & (~(ENTITY_FLAG_INVISIBLE_TO_LOCAL | ENTITY_FLAG_NAME_TAG_HIDDEN))
     }
     .Some(EntityInfo {
         type_hash: st.canonical_hashes.lookup(hash_key) ?? 0u64

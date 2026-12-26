@@ -2456,9 +2456,15 @@ test "mem1 batch round-trip preserves player inventory and sweeps entities on ti
     let buf2: [u8; 152] = [0u8; 152]
     assert encode_entity_mirror_header(mut buf2, 0u64, 0u16, 0u16, 1u32, 42u32)
     let mob2_id: u64 = (1u64 << 32u64) | 13u64
-    assert encode_entity_mirror_entity(mut buf2, 16u64, mirrored_entity_box(mob2_id, 0xCAFEu64, 0i32, 9.0f64, 65.0f64, 8.0f64, 0.5f64, 1.0f64, 10.0f32))
+    let mob2: MirroredEntity = mirrored_entity_box(mob2_id, 0xCAFEu64, 0i32, 9.0f64, 65.0f64, 8.0f64, 0.5f64, 1.0f64, 10.0f32)
+    // High additive ENTITY_FLAG_* bits (including 22, 23, and 24) pass through MEM1 unmasked.
+    let high_flags: u32 = ENTITY_FLAG_INVISIBLE | (1u32 << 21u32) | (1u32 << 22u32) | (1u32 << 23u32) | (1u32 << 24u32)
+    mob2.flags = high_flags
+    assert encode_entity_mirror_entity(mut buf2, 16u64, mob2)
     assert decode_entity_mirror_batch(mut em, mut pm, buf2).is_some()
     assert entity_count(em) == 2u64
+    let .Some(got_m2) = get_entity(em, mob2_id) else { assert false; return }
+    assert got_m2.flags == high_flags
 
     // Bad magic or wrong length rejected without mutating mirrors.
     let bad: [u8; 16] = [0u8; 16]

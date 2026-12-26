@@ -359,8 +359,15 @@ pub const HUD_BAR_FLAG_SPECTATOR: u32 = 1u32 << 11u32
 pub const HUD_BAR_FLAG_REDUCED_DEBUG: u32 = 1u32 << 12u32
 /// `HudBarsInfo.flags` bit: `Minecraft.isPaused()` is true (singleplayer pause, false on multiplayer).
 pub const HUD_BAR_FLAG_PAUSED: u32 = 1u32 << 13u32
+/// `HudBarsInfo.flags` bit: the client level's scoreboard has an objective assigned to
+/// `DisplaySlot.BELOW_NAME` (`Scoreboard.getDisplayObjective(DisplaySlot.BELOW_NAME) != null`).
+///
+/// Vanilla draws a below-name score line only for entities that also have a score entry for that
+/// objective, pass `shouldShowName`, and are within `Attributes.BELOW_NAME_DISTANCE` (default `10`
+/// blocks).
+pub const HUD_BAR_FLAG_BELOW_NAME: u32 = 1u32 << 14u32
 /// Bitmask of all defined `HudBarsInfo.flags` bits.
-pub const HUD_BAR_FLAG_MASK: u32 = (1u32 << 14u32) - 1u32
+pub const HUD_BAR_FLAG_MASK: u32 = (1u32 << 15u32) - 1u32
 
 /// `HudBarsInfo.main_arm` value matching `HumanoidArm.LEFT`.
 pub const MAIN_ARM_LEFT: u8 = 0u8

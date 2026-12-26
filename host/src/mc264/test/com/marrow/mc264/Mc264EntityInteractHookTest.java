@@ -11,12 +11,21 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import com.google.common.collect.ImmutableList;
+import java.lang.reflect.Constructor;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.player.AbstractClientPlayer;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.MappedRegistry;
 import net.minecraft.core.Registry;
@@ -45,7 +54,11 @@ import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.world.entity.animal.parrot.Parrot;
 import net.minecraft.world.entity.animal.sheep.Sheep;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.entity.ai.attributes.AttributeMap;
+import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
 import net.minecraft.world.entity.decoration.ArmorStand;
+import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.cubemob.Slime;
 import net.minecraft.world.entity.monster.zombie.Zombie;
@@ -59,6 +72,12 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.scores.DisplaySlot;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.PlayerTeam;
+import net.minecraft.world.scores.Scoreboard;
+import net.minecraft.world.scores.Team;
+import net.minecraft.world.scores.criteria.ObjectiveCriteria;
 
 public final class Mc264EntityInteractHookTest {
     private static final String[] REQUIRED_RUNTIME_RESOURCES = {
@@ -129,6 +148,8 @@ public final class Mc264EntityInteractHookTest {
         }
 
         private static final class TestClientLevel extends ClientLevel {
+            Scoreboard scoreboard;
+
             TestClientLevel() {
                 super(null, null, null, null, 0, 0, null, 0);
             }
@@ -136,6 +157,11 @@ public final class Mc264EntityInteractHookTest {
             @Override
             public long getGameTime() {
                 return tick;
+            }
+
+            @Override
+            public Scoreboard getScoreboard() {
+                return scoreboard;
             }
         }
 
@@ -630,9 +656,326 @@ public final class Mc264EntityInteractHookTest {
                     clientRt.shutdown();
                     clField.set(null, prevCl);
                 }
+
+                // #1051: client-only ENTITY_FLAG_INVISIBLE_TO_LOCAL, ENTITY_FLAG_NAME_TAG_HIDDEN,
+                // and HUD_BAR_FLAG_BELOW_NAME (DisplaySlot.BELOW_NAME).
+                int clientOnlyMask = Mc264EntityInspect.ENTITY_FLAG_INVISIBLE_TO_LOCAL
+                    | Mc264EntityInspect.ENTITY_FLAG_NAME_TAG_HIDDEN;
+                checkEq(0, pFlags & clientOnlyMask, "extraEntityFlags never sets client-only bits on player");
+                checkEq(0, zFlags & clientOnlyMask, "extraEntityFlags never sets client-only bits on zombie");
+                checkEq(0, sFlags & clientOnlyMask, "extraEntityFlags never sets client-only bits on armor stand");
+                checkEq(0, iFlags & clientOnlyMask, "extraEntityFlags never sets client-only bits on item");
+                testIssue1051VisibilityAndBelowName(player, synth);
             } finally {
                 rt.shutdown();
             }
+        }
+
+        private static RemotePlayer makeClientPlayer(
+            TestClientLevel lvl,
+            int id,
+            String name,
+            GameType mode,
+            double x,
+            double y,
+            double z
+        ) throws Exception {
+            RemotePlayer p = alloc(RemotePlayer.class);
+            setField(p, Entity.class, "id", id);
+            setField(p, Entity.class, "level", lvl);
+            setField(p, Entity.class, "entityData", new Zombie(EntityTypes.ZOMBIE, lvl).getEntityData());
+            setField(p, Entity.class, "passengers", ImmutableList.of());
+            setField(p, Entity.class, "position", new Vec3(x, y, z));
+            setField(p, LivingEntity.class, "attributes", new AttributeMap(Player.createAttributes().build()));
+            Constructor<?> gpCtor = Class.forName("com.mojang.authlib.GameProfile")
+                .getConstructor(UUID.class, String.class);
+            Object profile = gpCtor.newInstance(
+                UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8)), name);
+            setField(p, Player.class, "gameProfile", profile);
+            PlayerInfo info = alloc(PlayerInfo.class);
+            setField(info, PlayerInfo.class, "gameMode", mode);
+            setField(p, AbstractClientPlayer.class, "playerInfo", info);
+            return p;
+        }
+
+        private static void setClientPlayerMode(RemotePlayer p, GameType mode) throws Exception {
+            Field f = AbstractClientPlayer.class.getDeclaredField("playerInfo");
+            f.setAccessible(true);
+            setField(f.get(p), PlayerInfo.class, "gameMode", mode);
+        }
+
+        private static Mc264EntityInspect.LocalViewSnapshot makeView(
+            int playerId,
+            int cameraId,
+            boolean hasCrosshair,
+            int crosshairId,
+            boolean hudHidden,
+            double cx,
+            double cy,
+            double cz
+        ) {
+            return new Mc264EntityInspect.LocalViewSnapshot(
+                true, playerId, true, cameraId, hasCrosshair, crosshairId, 0, hudHidden, true, cx, cy, cz
+            );
+        }
+
+        private static void testIssue1051VisibilityAndBelowName(
+            ServerPlayer serverPlayer,
+            ServerPlayer synth
+        ) throws Exception {
+            final int INV = Mc264EntityInspect.ENTITY_FLAG_INVISIBLE_TO_LOCAL;
+            final int HID = Mc264EntityInspect.ENTITY_FLAG_NAME_TAG_HIDDEN;
+
+            Scoreboard sb = new Scoreboard();
+            TestClientLevel lvl = alloc(TestClientLevel.class);
+            setField(lvl, Level.class, "isClientSide", true);
+            setField(lvl, Level.class, "random", RandomSource.create(2L));
+            setField(lvl, Level.class, "dimension", Level.OVERWORLD);
+            lvl.scoreboard = sb;
+
+            TestClientLevel otherLvl = alloc(TestClientLevel.class);
+            setField(otherLvl, Level.class, "isClientSide", true);
+            setField(otherLvl, Level.class, "random", RandomSource.create(3L));
+            setField(otherLvl, Level.class, "dimension", Level.NETHER);
+            otherLvl.scoreboard = sb;
+
+            RemotePlayer viewer = makeClientPlayer(lvl, 100, "Alice", GameType.SURVIVAL, 0.0, 64.0, 0.0);
+            RemotePlayer target = makeClientPlayer(lvl, 101, "Bob", GameType.SURVIVAL, 5.0, 64.0, 0.0);
+            RemotePlayer otherDim = makeClientPlayer(otherLvl, 102, "Carol", GameType.SURVIVAL, 5.0, 64.0, 0.0);
+            Mc264EntityInspect.LocalViewSnapshot view = makeView(100, 100, false, 0, false, 0.0, 64.0, 0.0);
+
+            // Absent viewer/view and cross-dimension entities always return 0.
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, null, view), "null viewer -> 0");
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, Mc264EntityInspect.LocalViewSnapshot.NONE),
+                "inactive view -> 0");
+            otherDim.setInvisible(true);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(otherDim, viewer, view), "other level -> 0");
+
+            // Unteamed visible player, self/camera entity, F1 hudHidden, and vehicle.
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view), "visible unteamed player");
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(viewer, viewer, view), "self as camera hidden");
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(
+                viewer, viewer, makeView(100, 101, false, 0, false, 0.0, 64.0, 0.0)),
+                "self shown when camera is another entity");
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(
+                target, viewer, makeView(100, 101, false, 0, false, 0.0, 64.0, 0.0)),
+                "target hidden when spectated as camera entity");
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(
+                target, viewer, makeView(100, 100, false, 0, true, 0.0, 64.0, 0.0)),
+                "unteamed target hidden when HUD is hidden");
+            setField(target, Entity.class, "passengers", ImmutableList.of(viewer));
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "unteamed vehicle player hidden");
+            setField(target, Entity.class, "passengers", ImmutableList.of());
+
+            // Invisibility + spectator mode.
+            target.setInvisible(true);
+            checkEq(INV | HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "invisible unteamed player sets both bits");
+            setClientPlayerMode(viewer, GameType.SPECTATOR);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "spectator sees invisible player and name tag");
+            setClientPlayerMode(viewer, GameType.SURVIVAL);
+
+            // Team seeFriendlyInvisibles + all four Team.Visibility modes.
+            PlayerTeam red = sb.addPlayerTeam("red");
+            PlayerTeam blue = sb.addPlayerTeam("blue");
+            sb.addPlayerToTeam("Bob", red);
+            sb.addPlayerToTeam("Alice", red);
+            red.setSeeFriendlyInvisibles(false);
+            checkEq(INV | HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "invisible teammate without seeFriendlyInvisibles");
+            red.setSeeFriendlyInvisibles(true);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "invisible teammate with seeFriendlyInvisibles");
+            sb.addPlayerToTeam("Alice", blue);
+            checkEq(INV | HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "invisible enemy even when enemy team has seeFriendlyInvisibles");
+
+            target.setInvisible(false);
+            red.setNameTagVisibility(Team.Visibility.ALWAYS);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view), "team ALWAYS visible");
+            // Vanilla LivingEntityRenderer.shouldShowName returns the team switch directly before F1/vehicle/camera.
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(
+                target, viewer, makeView(100, 100, false, 0, true, 0.0, 64.0, 0.0)),
+                "team ALWAYS matches vanilla early return with HUD hidden");
+
+            red.setNameTagVisibility(Team.Visibility.NEVER);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view), "team NEVER enemy");
+            sb.addPlayerToTeam("Alice", red);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view), "team NEVER teammate");
+
+            red.setNameTagVisibility(Team.Visibility.HIDE_FOR_OTHER_TEAMS);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OTHER_TEAMS same team shown");
+            target.setInvisible(true);
+            red.setSeeFriendlyInvisibles(true);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OTHER_TEAMS invisible ally with seeFriendlyInvisibles shown");
+            red.setSeeFriendlyInvisibles(false);
+            checkEq(INV | HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OTHER_TEAMS invisible ally without seeFriendlyInvisibles hidden");
+            target.setInvisible(false);
+            sb.addPlayerToTeam("Alice", blue);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OTHER_TEAMS other team hidden");
+            sb.removePlayerFromTeam("Alice", blue);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OTHER_TEAMS unteamed viewer shown (vanilla)");
+
+            red.setNameTagVisibility(Team.Visibility.HIDE_FOR_OWN_TEAM);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OWN_TEAM unteamed viewer shown (vanilla)");
+            sb.addPlayerToTeam("Alice", blue);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OWN_TEAM other team shown");
+            sb.addPlayerToTeam("Alice", red);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "HIDE_FOR_OWN_TEAM same team hidden");
+            sb.removePlayerFromTeam("Alice", red);
+            sb.removePlayerFromTeam("Bob", red);
+
+            // Discrete (sneaking) 32-block cutoff and Attributes.NAME_TAG_DISTANCE gate.
+            target.setShiftKeyDown(true);
+            setField(target, Entity.class, "position", new Vec3(31.9, 64.0, 0.0));
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "sneaking player at 31.9 blocks keeps name tag shown");
+            setField(target, Entity.class, "position", new Vec3(32.0, 64.0, 0.0));
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "sneaking player at 32.0 blocks hides name tag");
+            target.setShiftKeyDown(false);
+            setField(target, Entity.class, "position", new Vec3(63.9, 64.0, 0.0));
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "standing player at 63.9 blocks shown");
+            setField(target, Entity.class, "position", new Vec3(64.0, 64.0, 0.0));
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "standing player at 64.0 blocks hidden");
+            AttributeInstance ntd = target.getAttribute(Attributes.NAME_TAG_DISTANCE);
+            check(ntd != null, "Player has NAME_TAG_DISTANCE attribute");
+            ntd.setBaseValue(100.0);
+            setField(target, Entity.class, "position", new Vec3(80.0, 64.0, 0.0));
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "NAME_TAG_DISTANCE=100 shows player at 80 blocks");
+            ntd.setBaseValue(0.0);
+            setField(target, Entity.class, "position", new Vec3(1.0, 64.0, 0.0));
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(target, viewer, view),
+                "NAME_TAG_DISTANCE=0 hides player at 1 block");
+
+            // MobRenderer: unnamed, custom-named (with/without crosshair), customNameVisible, team NEVER.
+            Zombie mob = new Zombie(EntityTypes.ZOMBIE, lvl);
+            mob.setId(110);
+            mob.setPos(3.0, 64.0, 0.0);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(mob, viewer, view), "unnamed mob hidden");
+            mob.setCustomName(Component.literal("Zed"));
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(mob, viewer, view),
+                "named mob without crosshair hidden");
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(
+                mob, viewer, makeView(100, 100, true, 110, false, 0.0, 64.0, 0.0)),
+                "named mob under crosshair shown");
+            mob.setCustomNameVisible(true);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(mob, viewer, view),
+                "mob with customNameVisible shown");
+            red.setNameTagVisibility(Team.Visibility.NEVER);
+            sb.addPlayerToTeam(mob.getScoreboardName(), red);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(mob, viewer, view),
+                "mob on NEVER team hidden even with customNameVisible");
+
+            // ArmorStandRenderer: depends solely on isCustomNameVisible() (plus NAME_TAG_DISTANCE).
+            ArmorStand stand = new ArmorStand(EntityTypes.ARMOR_STAND, lvl);
+            stand.setId(111);
+            stand.setPos(3.0, 64.0, 0.0);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(stand, viewer, view),
+                "armor stand without customNameVisible hidden");
+            stand.setCustomName(Component.literal("Holo"));
+            stand.setCustomNameVisible(true);
+            stand.setInvisible(true);
+            checkEq(INV, Mc264EntityInspect.clientVisibilityFlags(
+                stand, viewer, makeView(100, 100, false, 0, true, 0.0, 64.0, 0.0)),
+                "invisible hologram armor stand sets INV only, name tag shown");
+            stand.setPos(64.0, 64.0, 0.0);
+            checkEq(INV | HID, Mc264EntityInspect.clientVisibilityFlags(stand, viewer, view),
+                "armor stand at 64 blocks hides name tag");
+
+            // ItemFrameRenderer: !hudHidden && crosshair && item.getCustomName() != null.
+            ItemFrame frame = new ItemFrame(EntityTypes.ITEM_FRAME, lvl);
+            frame.setId(112);
+            frame.setPos(2.0, 64.0, 0.0);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(
+                frame, viewer, makeView(100, 100, true, 112, false, 0.0, 64.0, 0.0)),
+                "empty item frame hidden");
+            ItemStack named = new ItemStack(Items.BREAD);
+            named.set(DataComponents.CUSTOM_NAME, Component.literal("Loaf"));
+            frame.setSilent(true);
+            frame.setItem(named, false);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(frame, viewer, view),
+                "named item frame without crosshair hidden");
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(
+                frame, viewer, makeView(100, 100, true, 112, false, 0.0, 64.0, 0.0)),
+                "named item frame under crosshair shown");
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(
+                frame, viewer, makeView(100, 100, true, 112, true, 0.0, 64.0, 0.0)),
+                "named item frame hidden when HUD hidden");
+
+            // EntityRenderer (ItemEntity and EnderDragon).
+            ItemEntity drop = new ItemEntity(lvl, 2.0, 64.0, 0.0, new ItemStack(Items.BREAD));
+            drop.setId(113);
+            checkEq(HID, Mc264EntityInspect.clientVisibilityFlags(drop, viewer, view), "unnamed item hidden");
+            drop.setCustomName(Component.literal("Drop"));
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(
+                drop, viewer, makeView(100, 100, true, 113, false, 0.0, 64.0, 0.0)),
+                "named item under crosshair shown");
+            EnderDragon dragon = alloc(EnderDragon.class);
+            setField(dragon, Entity.class, "id", 114);
+            setField(dragon, Entity.class, "level", lvl);
+            setField(dragon, Entity.class, "entityData", new Zombie(EntityTypes.ZOMBIE, lvl).getEntityData());
+            setField(dragon, Entity.class, "position", new Vec3(4.0, 64.0, 0.0));
+            setField(dragon, Entity.class, "stringUUID", UUID.randomUUID().toString());
+            dragon.setCustomNameVisible(true);
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(
+                dragon, viewer, makeView(100, 100, false, 0, true, 0.0, 64.0, 0.0)),
+                "EnderDragon uses EntityRenderer.shouldShowName");
+
+            // Fallback to viewer eye position when camera position is unavailable.
+            setField(target, Entity.class, "position", new Vec3(5.0, 64.0, 0.0));
+            ntd.setBaseValue(64.0);
+            Mc264EntityInspect.LocalViewSnapshot noCamPos = new Mc264EntityInspect.LocalViewSnapshot(
+                true, 100, true, 100, false, 0, 0, false, false, 0.0, 0.0, 0.0
+            );
+            checkEq(0, Mc264EntityInspect.clientVisibilityFlags(target, viewer, noCamPos),
+                "viewer eye fallback shows nearby player");
+
+            // Mc264HudPhases.hasBelowNameObjective matches DisplaySlot.BELOW_NAME only.
+            check(!Mc264HudPhases.hasBelowNameObjective(null), "null scoreboard -> false");
+            check(!Mc264HudPhases.hasBelowNameObjective(sb), "empty scoreboard -> false");
+            Objective hpObj = sb.addObjective(
+                "hp", ObjectiveCriteria.DUMMY, Component.literal("HP"),
+                ObjectiveCriteria.RenderType.HEARTS, false, null);
+            sb.setDisplayObjective(DisplaySlot.SIDEBAR, hpObj);
+            sb.setDisplayObjective(DisplaySlot.LIST, hpObj);
+            check(!Mc264HudPhases.hasBelowNameObjective(sb), "SIDEBAR and LIST do not set BELOW_NAME");
+            sb.setDisplayObjective(DisplaySlot.BELOW_NAME, hpObj);
+            check(Mc264HudPhases.hasBelowNameObjective(sb), "BELOW_NAME objective active");
+            sb.setDisplayObjective(DisplaySlot.BELOW_NAME, null);
+            check(!Mc264HudPhases.hasBelowNameObjective(sb), "cleared BELOW_NAME -> false");
+
+            // Mc264Adapter.resolveServerViewPlayer matches id + dim and excludes synthetic/inactive.
+            List<ServerPlayer> srvPlayers = List.of(synth, serverPlayer);
+            int spDim = Mc264Adapter.dimensionId(serverPlayer.level());
+            checkEq(serverPlayer, Mc264Adapter.resolveServerViewPlayer(
+                srvPlayers, new Mc264EntityInspect.LocalViewSnapshot(
+                    true, serverPlayer.getId(), true, serverPlayer.getId(), false, 0, spDim, false, false, 0, 0, 0)),
+                "resolveServerViewPlayer matches real player in same dim");
+            checkEq(null, Mc264Adapter.resolveServerViewPlayer(
+                srvPlayers, new Mc264EntityInspect.LocalViewSnapshot(
+                    true, serverPlayer.getId(), true, serverPlayer.getId(), false, 0, spDim + 1, false, false, 0, 0, 0)),
+                "resolveServerViewPlayer skips wrong dim");
+            checkEq(null, Mc264Adapter.resolveServerViewPlayer(
+                srvPlayers, new Mc264EntityInspect.LocalViewSnapshot(
+                    true, synth.getId(), true, synth.getId(), false, 0, spDim, false, false, 0, 0, 0)),
+                "resolveServerViewPlayer skips synthetic player");
+            checkEq(null, Mc264Adapter.resolveServerViewPlayer(
+                srvPlayers, Mc264EntityInspect.LocalViewSnapshot.NONE),
+                "resolveServerViewPlayer returns null for NONE");
         }
     }
 }

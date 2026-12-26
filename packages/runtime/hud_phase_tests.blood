@@ -123,8 +123,9 @@ test "rt_hud_controls_multimod_quarantine_disconnect_and_denial" {
         assert svc_wr_player_selected_slot(nb, 0u64) == 6u32
         rt_slot_put<HostBridge>(bh, move nb)
 
-        // MHB1 seqlock: odd seq ignored, even seq decoded.
+        // MHB1 seqlock: odd seq ignored, even seq decoded (including HUD_BAR_FLAG_BELOW_NAME).
         let bars: marrow.HudBarsInfo = marrow.hud_bars_info_default()
+        bars.flags = bars.flags | marrow.HUD_BAR_FLAG_BELOW_NAME
         bars.gui_ticks = 321i32
         bars.main_arm = marrow.MAIN_ARM_LEFT
         let bbuf: [u8; 104] = [0u8; 104]

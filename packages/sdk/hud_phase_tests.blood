@@ -24,6 +24,7 @@ priv fn hp_t_zero_alloc_codecs() -> bool {
     if decode_hud_phase_context(cbuf) != .Some(ctx) { return false }
 
     let bars: HudBarsInfo = hud_bars_info_default()
+    bars.flags = bars.flags | HUD_BAR_FLAG_BELOW_NAME
     bars.main_arm = MAIN_ARM_LEFT
     bars.attack_indicator = ATTACK_INDICATOR_HOTBAR
     bars.attack_strength_scale = 0.5f32
@@ -87,6 +88,18 @@ test "hud_phase_codecs_roundtrip_validation_and_zero_alloc" {
     bbuf[93u64] = 1u8
     bbuf[94u64] = 1u8
     assert decode_hud_bars_info(bbuf) is .None
+    bbuf[94u64] = 0u8
+    assert HUD_BAR_FLAG_BELOW_NAME == (1u32 << 14u32)
+    assert HUD_BAR_FLAG_MASK == ((1u32 << 15u32) - 1u32)
+    let bn_bars: HudBarsInfo = hud_bars_info_default()
+    bn_bars.flags = HUD_BAR_FLAG_MASK
+    assert encode_hud_bars_info(mut bbuf, bn_bars)
+    assert decode_hud_bars_info(bbuf) == .Some(bn_bars)
+    let bad_bars: HudBarsInfo = hud_bars_info_default()
+    bad_bars.flags = 1u32 << 15u32
+    assert !encode_hud_bars_info(mut bbuf, bad_bars)
+    wire.put_u32_le(mut bbuf, 0u64, 1u32 << 15u32)
+    assert decode_hud_bars_info(bbuf) is .None
 
     // Sprite transform reserved bits rejected.
     let sbuf: [u8; 48] = [0u8; 48]
@@ -135,9 +148,21 @@ test "hud_phase_sim_host_and_cap_denial" {
         assert Ui.hud_bars() is .None
     }
 
+    // sim_set_below_name is a no-op before a HudBarsInfo snapshot exists.
+    sim_set_below_name(s, true)
+    provide { SimHost(s) } {
+        assert Ui.hud_bars() is .None
+    }
+
     let bars: HudBarsInfo = hud_bars_info_default()
     bars.gui_ticks = 55i32
     sim_set_hud_bars(s, .Some(bars))
+    sim_set_below_name(s, true)
+    provide { SimHost(s) } {
+        let .Some(hb_on) = Ui.hud_bars() else { assert false; return }
+        assert (hb_on.flags & HUD_BAR_FLAG_BELOW_NAME) != 0u32
+    }
+    sim_set_below_name(s, false)
     sim_set_hud_phase_context(s, .Some(hud_phase_context_empty(HUD_PHASE_PRE_FOOD)))
 
     provide { SimHost(s) } {

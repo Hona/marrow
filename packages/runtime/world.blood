@@ -7233,18 +7233,28 @@ priv fn rtw_entity_get(mut b: HostBridge, entity: ai.EntityId) -> Option<marrow.
     if entity.bits == 0u64 {
         return .None
     }
+    // Client-only visibility bits must stay 0 in server hooks and on dedicated servers.
+    let client_only_mask: u32 = marrow.ENTITY_FLAG_INVISIBLE_TO_LOCAL | marrow.ENTITY_FLAG_NAME_TAG_HIDDEN
+    let is_server: bool = b.is_server_hook || svc_recipes_is_dedicated_server(b)
     if !rt_bridge_uses_live_world(b) {
-        return marrow.sim_entity_get_locked(b.sim, entity)
+        let .Some(info) = marrow.sim_entity_get_locked(b.sim, entity) else {
+            return .None
+        }
+        if is_server {
+            info.flags = info.flags & (~client_only_mask)
+        }
+        return .Some(info)
     }
     let _synced_em: u32 = rt_sync_entity_mirror_from_bridge(mut b)
     let eid: u64 = rtw_resolve_entity_id(b, entity.bits)
     let .Some(e) = world_mirror.get_entity(b.world_mirror.entities, eid) else {
         return .None
     }
+    let flags: u32 = if is_server { e.flags & (~client_only_mask) } else { e.flags }
     .Some(marrow.EntityInfo {
         type_hash: e.type_hash
         dim: e.dim
-        flags: e.flags
+        flags: flags
         pos: marrow.Vec3d { x: e.x, y: e.y, z: e.z }
         vel: marrow.Vec3d { x: e.vx, y: e.vy, z: e.vz }
         bb_min: marrow.Vec3d { x: e.bb_min_x, y: e.bb_min_y, z: e.bb_min_z }
